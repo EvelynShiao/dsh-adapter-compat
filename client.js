@@ -485,15 +485,15 @@ window.__ModuleLoader__.load({
       subFreed: '已删 {count} 条 · 释放 {mb} MB',
       subPurgeFailed: '清理失败',
       subNote: '真删不可逆（删前自动备份到 backup-true-delete-subagent）；正在运行的跳过',
-      /* A线：自动瘦身设置（2026-10-24） */
+      /* A线：自动瘦身设置（2026-10-24 / v2 物理切除 2026-12-01） */
       asNav: '自动瘦身',
-      asDesc: '开机自动把大会话的老轮次瘦身（擦推理流/工具输出，结构不动）。默认关',
+      asDesc: '开机自动把大会话的旧轮次瘦身（物理删除工具链/思考链/注入，只留最终回复；已开着的会话也允许）。默认关',
       asToggle: '开机自动瘦身',
-      asToggleDesc: '开了每次启动 90 秒后扫一遍：非运行中 + ≥1MB 的会话自动瘦身（走 verify/备份/回滚全套门禁）',
+      asToggleDesc: '开了每次启动 90 秒后扫一遍：≥1MB 的会话自动瘦身（正在生成的跳过；走 verify/备份/回滚全套门禁）',
       asKeep: '保留最近轮数',
       asKeepDesc: '最近 N 轮原文完整保留，更早的才瘦身（0 = 全部瘦）',
       asDigest: '摘要占位',
-      asDigestDesc: '占位符带「前两行 + 字数」，AI 翻旧账能认出这里原本在干嘛；关闭则纯「[内容已清除]」',
+      asDigestDesc: '（已废除：v2 物理切除不再产生任何占位符）',
       asMin: '事件数门槛',
       asMinDesc: '事件数低于此值的会话不碰（防误伤小会话）',
       asNote: '手动瘦身仍走会话与提示词里的瘦身面板；改完点保存，下次开机生效',
@@ -741,13 +741,13 @@ window.__ModuleLoader__.load({
       subPurgeFailed: 'Cleanup failed',
       subNote: 'True delete is irreversible (auto-backed-up to backup-true-delete-subagent first); running sessions are skipped',
       asNav: 'Auto slimming',
-      asDesc: 'At boot, automatically slim old turns of large sessions (wipe reasoning streams/tool outputs, keep structure). Default off',
+      asDesc: 'At boot, physically slims old turns of large sessions (delete tool/reasoning/injections, keep only final replies; open sessions allowed too). Default off',
       asToggle: 'Auto-slim at boot',
-      asToggleDesc: 'When on, 90s after each start: sessions that are not running and ≥1MB get slimmed (full verify/backup/rollback gates)',
+      asToggleDesc: 'When on, 90s after each start: sessions ≥1MB get slimmed (generating ones skipped; full verify/backup/rollback gates)',
       asKeep: 'Keep recent turns',
       asKeepDesc: 'The most recent N turns keep their full text; only older ones get slimmed (0 = all)',
       asDigest: 'Digest placeholder',
-      asDigestDesc: 'The placeholder carries "first two lines + char count" so the AI can tell what used to be there when reading old context; off = plain "[content cleared]"',
+      asDigestDesc: '(Retired: v2 physical excision produces no placeholders at all)',
       asMin: 'Event-count threshold',
       asMinDesc: 'Sessions with fewer events are untouched (protects small sessions)',
       asNote: 'Manual slimming still lives in the slimming panel under Sessions & Prompts; click save — takes effect next boot',
@@ -2022,12 +2022,6 @@ window.__ModuleLoader__.load({
           onChange: (e) => setOpts((p) => ({ ...p, keepTurns: Number(e.target.value.replace(/\D/g, '')) || 0 })),
         }))
 
-      const digestRow = h('div', { className: 'ac-row' },
-        h('div', null,
-          h('div', { className: 'ac-row-title' }, t('asDigest')),
-          h('div', { className: 'ac-row-desc' }, t('asDigestDesc'))),
-        h('button', { className: 'ac-btn', onClick: toggle('digest') }, opts.digest !== false ? t('renderFxOn') : t('renderFxOff')))
-
       const minRow = h('div', { className: 'ac-row' },
         h('div', null,
           h('div', { className: 'ac-row-title' }, t('asMin')),
@@ -2039,7 +2033,7 @@ window.__ModuleLoader__.load({
         }))
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-        autoRow, keepRow, digestRow, minRow,
+        autoRow, keepRow, minRow,
         h('div', { className: 'ac-row' },
           h('div', { className: 'ac-row-desc' }, note || t('asNote')),
           h('button', { className: 'ac-btn', disabled: busy, onClick: () => void save() }, busy ? t('saving') : t('save'))))

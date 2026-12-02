@@ -16,12 +16,12 @@
  *   - verify（true-delete.js 移植的宿主全套校验：seq dense + 状态机 + callId 配对）
  *     全绿才允许落盘，写完回读复核，不过就回滚——补错宁可不修。
  *
- * 占位正文用 [内容已清除]（与 slim.js 的 SLIM_PLACEHOLDER 同一惯例：结构合法、正文确实
- * 没了、一眼识别是修复占位而非真实输出）。
+ * 占位正文用 [内容已清除]（与 wire-tap.js 的 WIRE_PLACEHOLDER 同一惯例：结构合法、正文
+ * 确实没了、一眼识别是修复占位而非真实输出。slim v2 起瘦身本身不再产占位符——物理切除）。
  */
 import { randomUUID } from 'node:crypto'
 import { readSession, verify } from './true-delete.js'
-import { SLIM_PLACEHOLDER } from './slim.js'
+import { WIRE_PLACEHOLDER as SLIM_PLACEHOLDER } from './wire-tap.js'
 
 /**
  * 扫描事件数组里的 seq 断号。一个「连续断段」只报一个缺口：

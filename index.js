@@ -101,6 +101,7 @@ import { guardSessionFile, probeProtectedHead } from './head-guard.js'
 import { installWireTap, recordWireRequest, healBlankToolResults } from './wire-tap.js'
 import { healDeadAttachments } from './attachments.js'
 import { slimSession } from './slim.js'
+import { sessionRuntimeState, stopRunningTurn, refreshAfterRewrite } from './live-surgery.js'
 import { repairEvents, scanFile, describeGap, healStructure, healToolOrphans, scanToolOrphans } from './repair.js'
 import { installOrderRoute } from './order.js'
 import {
@@ -2524,18 +2525,22 @@ export async function moveSessionToWorkspace(ctx, options = {}) {
   const targetTitle = options?.targetTitle ?? options?.target
   const wsPath = `${home}/storages/workspace.json`
   if (!existsSync(wsPath)) throw new Error('workspace.json not found')
-  // 活体守卫：live 会话挪家会让内存 cwd/文件路径错位
-  if (isSessionLive(ctx, sessionId)) throw Object.assign(new Error('session is live'), { code: 'SESSION_LIVE' })
+  // 运行态守卫（2026-12-01 用户拍板「活对话不准迁移很不好」）：只拒正在生成的——
+  // 生成中搬目录会撕裂写句柄；开着但空闲的会话允许迁，迁完 detach+attach 重挂。
+  if (sessionRuntimeState(ctx, sessionId) === 'running') {
+    throw Object.assign(new Error('session is generating; stop it before moving'), { code: 'SESSION_BUSY' })
+  }
+  const wasOpen = sessionRuntimeState(ctx, sessionId) === 'open'
   const doc = JSON.parse(readFileSync(wsPath, 'utf8'))
   const workspaces = Object.values(doc?.tables?.workspaces ?? {})
   const plan = planMoveSession({ sessionId, targetTitle, home, workspaces })
   plan.srcDir = plan.file.replace(/\/session\.v4\.jsonl\.zstd$/, '')
   plan.sameDir = plan.srcDir === plan.targetDir
-  return await finishMove(ctx, { plan, doc, wsPath, sessionId, home })
+  return await finishMove(ctx, { plan, doc, wsPath, sessionId, home, wasOpen })
 }
 
-/** 实际写盘 + 注册表迁移 + 清理。 */
-async function finishMove(ctx, { plan, doc, wsPath, sessionId, home }) {
+/** 实际写盘 + 注册表迁移 + 清理。wasOpen：迁移前会话在宿主内存 → 迁完 detach+attach 重挂。 */
+async function finishMove(ctx, { plan, doc, wsPath, sessionId, home, wasOpen = false }) {
   // 1) 写目标（同目录=已在目标，跳过文件动作，只对齐注册表）
   if (!plan.sameDir) {
     try { rmSync(plan.targetDir, { recursive: true, force: true }) } catch { /* ignore */ }
@@ -2570,6 +2575,20 @@ async function finishMove(ctx, { plan, doc, wsPath, sessionId, home }) {
   }
   // 4) 废弃投影（cwd 身份变化必须冷重建）
   try { rmSync(`${home}/storages/session_projcache/sessions/${sessionId}.json`, { force: true }) } catch { /* ignore */ }
+  // 4.5) 活体重挂（2026-12-01）：内存实例还指向旧路径 → detach+attach 从新文件重载
+  if (wasOpen) {
+    try {
+      await ctx.inject(['workspaceRegistry'], async (svcs) => {
+        const reg = svcs?.workspaceRegistry
+        let ws = null
+        try { ws = typeof reg?.resolveByPath === 'function' ? await reg.resolveByPath(wsPath) : null } catch { /* ignore */ }
+        if (ws) {
+          try { await ws.detachSession(sessionId) } catch { /* ignore */ }
+          try { await ws.attachSession(sessionId) } catch { /* 下次打开自愈 */ }
+        }
+      })
+    } catch { /* 宿主无 workspaceRegistry 时退化为只刷列表 */ }
+  }
   // 5) 通知列表
   let refreshed = false
   try {
@@ -2609,7 +2628,7 @@ export function installMoveRoute(ctx, config = {}) {
           return reply(200, result)
         } catch (error) {
           const msg = String(error?.message ?? error)
-          const code = error?.code === 'SESSION_LIVE' ? 409 : /not found/i.test(msg) ? 404 : 400
+          const code = error?.code === 'SESSION_LIVE' || error?.code === 'SESSION_BUSY' ? 409 : /not found/i.test(msg) ? 404 : 400
           appendCompatLog(`move-session route FAILED(${code}): ${msg.slice(0, 200)}`)
           return reply(code, { ok: false, error: msg })
         }
@@ -2623,46 +2642,55 @@ export function installMoveRoute(ctx, config = {}) {
 }
 
 /**
- * 瘦身一个会话：定位 → live 判定 → 瘦身 → verify → 备份 → 写 → 读回复核 → 清 projcache → 刷新。
- * live 会话拒写（内存事件数组与文件错位，下次 flush 把原文写回 + seq 错乱）——照 session-kit
- * repairCurrentSession 的权威范式：409 让用户切走再操作。
- * @param {object} ctx - cordis 上下文（只用于 live 判定与列表刷新）。
+ * 瘦身一个会话（v2 物理切除式，2026-12-01）：定位 → 运行态判定 → 切除式瘦身 → verify →
+ * 备份 → 写 → 读回复核 → 活体重挂（detach+attach）/清 projcache → 刷新。
+ *
+ * 运行态语义（用户拍板「活对话 ≠ 会话在运行」，学 delete-turn）：
+ *   running：手动瘦身先 stop-first（停轮是操作的一部分）；自动瘦身直接跳过。
+ *   open   ：直接改文件，写完 detach+attach 让宿主从新文件重载（dsh-sync 落地补挂同款）。
+ *   cold   ：直接改文件（原路径）。
+ * @param {object} ctx - cordis 上下文（运行态判定/停轮/重挂/列表刷新）。
  * @param {string} sessionId - 目标会话 id。
- * @param {{write?:boolean, home?:string, keepTurns?:number, digest?:boolean}} options
- *   write:true 才落盘（默认干跑）；keepTurns/digest 透传 slimSession（A线 2026-10-24）。
+ * @param {{write?:boolean, home?:string, keepTurns?:number, auto?:boolean}} options
+ *   write:true 才落盘（默认干跑）；keepTurns 透传 slimSession（0=全瘦）；
+ *   auto:true = 自动瘦身（running 跳过而非停轮）。
  */
 export async function slimSessionFile(ctx, sessionId, options = {}) {
   const home = options.home ?? dshHomeDir()
   const write = options.write === true
+  const auto = options.auto === true
   const located = listSessionFiles(home).find((x) => x.id === sessionId)
   if (!located) throw Object.assign(new Error('session file not found'), { code: 'NOT_FOUND' })
-  if (isSessionLive(ctx, sessionId)) {
-    throw Object.assign(new Error('session is open in the host; switch to another conversation first'), { code: 'SESSION_LIVE' })
+  const state = sessionRuntimeState(ctx, sessionId)
+  if (state === 'running') {
+    if (auto) throw Object.assign(new Error('session is generating; skipped by auto-slim'), { code: 'SESSION_BUSY' })
+    await stopRunningTurn(ctx, sessionId) // 手动：停轮是点击的一部分（delete-turn 同款）
   }
-  const r = slimSession(located.file, { keepTurns: options.keepTurns, digest: options.digest })
+  const r = slimSession(located.file, { keepTurns: options.keepTurns })
   if (!r.ok) {
-    throw Object.assign(new Error('slim verify failed: ' + (r.problems?.[0] ?? '')), { code: 'VERIFY_FAILED', problems: r.problems })
+    throw Object.assign(new Error('slim verify failed: ' + (r.problems?.[0] ?? r.conflicts?.[0]?.kind ?? '')), { code: 'VERIFY_FAILED', problems: r.problems, conflicts: r.conflicts })
   }
-  const result = { ok: true, write, id: sessionId, before: r.before, after: r.after, saved: r.saved, events: r.events, keptTurns: r.keptTurns ?? 0 }
+  const result = { ok: true, write, id: sessionId, before: r.before, after: r.after, saved: r.saved, events: r.events, keptTurns: r.keptTurns ?? 0, removed: r.removed?.length ?? 0, plan: r.plan, runtimeState: state }
   if (!write) return result
   // 备份（独立目录，别和真删除墓碑清理的备份混一起）
   const backupDir = home + '/' + TRUE_DELETE_BACKUP_DIR + '-slim'
   let backupPath = null
   try { mkdirSync(backupDir, { recursive: true }); backupPath = backupDir + '/' + sessionId + '.jsonl.zstd'; copyFileSync(located.file, backupPath); result.backup = true } catch { result.backup = false }
-  // 写 + 读回复核（不过就回滚）
+  // 写 + 读回复核（归一化问题种类不新增才放行——与 slimSession 同语义；不过就回滚）
   writeSession(located.file, r.header, r.slimmed)
   const back = readSession(located.file)
   const v2 = verifySessionEvents(back.header, back.events)
-  if (!v2.ok) {
+  const normP = (p) => String(p).replace(/\d+/g, '#')
+  const baselineKinds = new Set((r.baselineProblems ?? []).map(normP))
+  const newProblems = (v2.problems ?? []).filter((p) => !baselineKinds.has(normP(p)))
+  if (newProblems.length > 0) {
     try { if (backupPath) copyFileSync(backupPath, located.file) } catch { /* 尽力回滚 */ }
-    throw Object.assign(new Error('post-write verify failed; rolled back'), { code: 'VERIFY_FAILED' })
+    throw Object.assign(new Error('post-write verify failed; rolled back: ' + newProblems[0]), { code: 'VERIFY_FAILED' })
   }
-  // 内容变了 → 投影要冷重建
-  try { rmSync(home + '/storages/session_projcache/sessions/' + sessionId + '.json', { force: true }) } catch { /* ignore */ }
-  // 刷新列表
-  try { const sessions = serviceOf(ctx, 'sessions'); if (typeof sessions?.refresh === 'function') await sessions.refresh() } catch { /* ignore */ }
+  // 活体（open）时 detach+attach 让宿主内存从新文件重载；冷会话只清投影缓存。都顺带刷列表。
+  await refreshAfterRewrite(ctx, sessionId, home)
   try { result.bytes = statSync(located.file).size } catch { /* ignore */ }
-  appendCompatLog(`slim ${sessionId.slice(0, 18)}: ${r.before} -> ${r.after} (saved ${r.saved}, events ${r.events})`)
+  appendCompatLog(`slim ${sessionId.slice(0, 18)}: ${r.before} -> ${r.after} (saved ${r.saved}, removed ${r.removed?.length ?? 0}, state ${state})`)
   return result
 }
 
@@ -2739,12 +2767,12 @@ export function installSlimRoute(ctx, config = {}) {
           for await (const chunk of req) { body += chunk; if (body.length > 65536) throw new Error('body too large') }
           const parsed = JSON.parse(body || '{}')
           if (typeof parsed?.sessionId !== 'string' || !parsed.sessionId) return reply(400, { ok: false, error: 'sessionId required' })
-          const result = await slimSessionFile(ctx, parsed.sessionId, { write: parsed.write === true })
+          const result = await slimSessionFile(ctx, parsed.sessionId, { write: parsed.write === true, keepTurns: parsed.keepTurns })
           appendCompatLog(`slim route ok: ${JSON.stringify(result).slice(0, 200)}`)
           return reply(200, result)
         } catch (error) {
           const msg = String(error?.message ?? error)
-          const code = error?.code === 'SESSION_LIVE' ? 409 : error?.code === 'NOT_FOUND' ? 404 : 400
+          const code = error?.code === 'SESSION_LIVE' || error?.code === 'SESSION_BUSY' || error?.code === 'STOP_FAILED' || error?.code === 'STOP_TIMEOUT' ? 409 : error?.code === 'NOT_FOUND' ? 404 : 400
           appendCompatLog(`slim route FAILED(${code}): ${msg.slice(0, 200)}`)
           return reply(code, { ok: false, error: msg, problems: error?.problems })
         }
@@ -2800,11 +2828,12 @@ export function installSlimRoute(ctx, config = {}) {
 }
 
 /* ── A线：自动瘦身选项（2026-10-24）──────────────────────────
-   用户定案：默认关 + 保留最近 N 轮可调 + 摘要占位。独立开关——关掉时
-   开机完全零成本（连定时器都不挂）；开启时也只动「非 live 且超过事件阈值」
-   的会话，逐个走 slimSessionFile 的全套门禁（verify/备份/回滚/projcache）。 */
+   用户定案：默认关 + 保留最近 N 轮可调。v2（2026-12-01）起摘要占位废除（物理切除式，
+   不再有任何占位符）；独立开关——关掉时开机完全零成本（连定时器都不挂）；开启时
+   只动「非 running 且超过事件阈值」的会话（活体 open 也允许，写完自动重挂），
+   逐个走 slimSessionFile 的全套门禁（verify/备份/回滚/projcache）。 */
 const SLIM_OPTIONS_FILE = 'adapter-compat-slim.json'
-const SLIM_DEFAULTS = { autoSlim: false, keepTurns: 10, digest: true, minEvents: 2000 }
+const SLIM_DEFAULTS = { autoSlim: false, keepTurns: 10, minEvents: 2000 }
 
 export function readSlimOptions(home = dshHomeDir()) {
   try {
@@ -2812,7 +2841,6 @@ export function readSlimOptions(home = dshHomeDir()) {
     return {
       autoSlim: raw.autoSlim === true,
       keepTurns: Number.isFinite(raw.keepTurns) && raw.keepTurns >= 0 ? Math.floor(raw.keepTurns) : SLIM_DEFAULTS.keepTurns,
-      digest: raw.digest !== false,
       minEvents: Number.isFinite(raw.minEvents) && raw.minEvents >= 100 ? Math.floor(raw.minEvents) : SLIM_DEFAULTS.minEvents,
     }
   } catch {
@@ -2832,10 +2860,7 @@ function applySlimPatch(patch) {
     if (!Number.isFinite(n) || n < 0 || n > 500) errors.push('keepTurns 应为 0~500')
     else next.keepTurns = Math.floor(n)
   }
-  if (patch?.digest !== undefined) {
-    if (typeof patch.digest !== 'boolean') errors.push('digest 应为布尔')
-    else next.digest = patch.digest
-  }
+  if (patch?.digest !== undefined) { /* v2 已废除摘要占位：兼容旧客户端传值，静默忽略 */ }
   if (patch?.minEvents !== undefined) {
     const n = Number(patch.minEvents)
     if (!Number.isFinite(n) || n < 100 || n > 100000) errors.push('minEvents 应为 100~100000')
@@ -2850,8 +2875,9 @@ function applySlimPatch(patch) {
 
 /**
  * A线：开机自动瘦身（用户开了 autoSlim 才挂；默认关 = 零成本）。
- * 规则：只动「非 live 且事件数 ≥ minEvents」的会话，keepTurns/digest 从设置读；
- * 逐个走 slimSessionFile 全套门禁（verify/备份/写后复核），单个失败不影响其余。
+ * 规则：只动「非 running 且事件数 ≥ minEvents」的会话（活体 open 允许，写完自动重挂），
+ * keepTurns 从设置读；逐个走 slimSessionFile 全套门禁（verify/备份/写后复核/重挂），
+ * 单个失败不影响其余。
  */
 export function installAutoSlim(ctx) {
   const opts = readSlimOptions()
@@ -2865,11 +2891,11 @@ export function installAutoSlim(ctx) {
           /* 便宜预筛：文件太小没必要动（<1MB 压缩后约 < 2k 事件），省一次整读。 */
           const st = statSync(entry.file)
           if (st.size < 1024 * 1024) continue
-          const r = await slimSessionFile(ctx, entry.id, { write: true, keepTurns: opts.keepTurns, digest: opts.digest })
+          const r = await slimSessionFile(ctx, entry.id, { write: true, keepTurns: opts.keepTurns, auto: true })
           if (r.saved > 0) done.push({ id: entry.id, saved: r.saved })
         } catch (e) {
           const code = e?.code
-          if (code === 'SESSION_LIVE' || code === 'NOT_FOUND') continue
+          if (code === 'SESSION_BUSY' || code === 'SESSION_LIVE' || code === 'NOT_FOUND') continue
           appendCompatLog(`auto-slim ${entry.id.slice(0, 18)} failed: ` + String(e?.message ?? e).slice(0, 120))
         }
       }

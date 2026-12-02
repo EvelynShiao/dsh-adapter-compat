@@ -808,7 +808,7 @@ export function excise(header, events, removeSeqs, options = {}) {
       if (typeof ev.data.headerSeq === "number") {
         let n = resolve(ev.data.headerSeq);
         if (n === undefined) {
-          const replacementHeader = findEarlierHeader(orig, oldSeq, remove, droppedSet);
+          const replacementHeader = findEarlierHeader(orig, oldSeq, remove, droppedCarriers);
           if (replacementHeader !== undefined) {
             n = resolve(replacementHeader);
             report.notes.push(`#${oldSeq} 的 headerSeq 原指向已删的 request/header #${ev.data.headerSeq}，改指 #${replacementHeader}`);
