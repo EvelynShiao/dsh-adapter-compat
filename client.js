@@ -578,6 +578,8 @@ window.__ModuleLoader__.load({
       unknown: '未知',
       stateExpand: '展开',
       stateCollapse: '折叠',
+      /* 两段式折叠（2026-12-02）：第二段「详细配置」行的标题 */
+      configRow: '详细配置',
       runBtn: '执行',
       loadingPrefs: '读取设置…',
       on: '开启',
@@ -830,6 +832,7 @@ window.__ModuleLoader__.load({
       unknown: 'unknown',
       stateExpand: 'Expand',
       stateCollapse: 'Collapse',
+      configRow: 'Configuration',
       runBtn: 'Run',
       loadingPrefs: 'Loading settings…',
       on: 'On',
@@ -865,13 +868,18 @@ window.__ModuleLoader__.load({
 
     const style = `
       .ac-settings { display: flex; flex-direction: column; width: 100%; max-width: 760px; gap: 10px; }
-      /* 折叠行（2026-11-24 仿 session-kit SessionKitFoldRow）：轻量分隔线行，不再是重卡片。 */
+      /* 折叠行（2026-11-24 仿 session-kit SessionKitFoldRow）：轻量分隔线行，不再是重卡片。
+         2026-12-02 两段式：详请下再挂一根「详细配置」行（同款分隔线行、标题字号略小）。 */
       .ac-fold { display: flex; flex-direction: column; gap: 8px; }
       .ac-fold-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 0; border-bottom: 0.5px solid var(--dsh-color-border, rgba(128,128,128,0.28)); flex-wrap: wrap; }
+      .ac-fold-row-nested { padding: 10px 0; }
       .ac-fold-text { min-width: 0; flex: 1 1 auto; }
       .ac-fold-title { font-size: 14px; line-height: 20px; color: var(--dsw-alias-label-primary); }
-      .ac-fold-hint { display: block; margin-top: 4px; font-size: 12px; line-height: 1.45; color: var(--dsw-alias-label-secondary); opacity: 0.82; }
+      .ac-fold-subtitle { font-size: 13px; color: var(--dsw-alias-label-secondary); }
+      .ac-fold-hint { display: block; margin-top: 4px; font-size: 12px; line-height: 1.45; color: var(--dsw-alias-label-secondary); opacity: 0.72; }
       .ac-fold-body { display: flex; flex-direction: column; gap: 10px; padding-top: 4px; }
+      /* 分区页首说明行（会话日志修复去大折叠后，desc 以页内说明形式常驻）。 */
+      .ac-intro { font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-secondary); padding: 2px 0 6px; }
       .ac-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; background: var(--dsw-alias-bg-base); }
       .ac-row-title { font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary); }
       .ac-row-desc { font-size: 12px; color: var(--dsw-alias-label-secondary); margin-top: 2px; }
@@ -1632,17 +1640,38 @@ window.__ModuleLoader__.load({
     /** 折叠块：默认收起，点标题/按钮展开（2026-10-16 用户要求「默认折叠」）。
      *  2026-11-24 复刻 session-kit 的 SessionKitFoldRow（「▸ 注入源开关」那套）：
      *  标题左侧三角 + 描述仅展开时显示 + 右侧 outline「展开/折叠」按钮；
-     *  行样式从「卡片边框圆角」改为「细分隔线」的轻量行，与「会话与提示词」视觉一致。 */
+     *  行样式从「卡片边框圆角」改为「细分隔线」的轻量行，与「会话与提示词」视觉一致。
+     *  2026-12-02 两段式（用户口径「点了展开→显示详请，还有个展开→再点→得到子项目配置」）：
+     *    第一段展开只显示「详请」（desc），不放任何配置；
+     *    详请下方一根「▸ 详细配置」行（按钮与参考行同款 primitives.Button outline、同位置），
+     *    点它的「展开」才渲染子项目配置（children）。第一段收起时第二段一并归位。
+     *  按钮形状对齐参考行：ac-btn 自绘按钮 → primitives.Button variant='outline'（session-kit
+     *  SessionKitFoldRow 同款），位置同为标题行右侧、垂直居中。 */
     function Fold({ title, desc, children, defaultOpen = false }) {
       const [open, setOpen] = useState(defaultOpen)
+      const [configOpen, setConfigOpen] = useState(false)
+      const toggleOpen = () => {
+        if (open) { setOpen(false); setConfigOpen(false) } else setOpen(true)
+      }
       return h('div', { className: 'ac-fold' },
         h('div', { className: 'ac-fold-row' },
           h('div', { className: 'ac-fold-text' },
-            h('div', { className: 'ac-fold-title', style: { cursor: 'pointer' }, onClick: () => setOpen((v) => !v) },
+            h('div', { className: 'ac-fold-title', style: { cursor: 'pointer' }, onClick: toggleOpen },
               `${open ? '▾' : '▸'} ${title}`),
             open && desc ? h('small', { className: 'ac-fold-hint' }, desc) : null),
-          h('button', { className: 'ac-btn', onClick: () => setOpen((v) => !v) }, open ? t('stateCollapse') : t('stateExpand'))),
-        open ? h('div', { className: 'ac-fold-body' }, children) : null)
+          h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
+            h(primitives.Button, { variant: 'outline', onClick: toggleOpen },
+              open ? t('stateCollapse') : t('stateExpand')))),
+        open ? h('div', { className: 'ac-fold-body' },
+          /* 第二段：详细配置行（只有点它才出现子项目配置）。 */
+          h('div', { className: 'ac-fold-row ac-fold-row-nested' },
+            h('div', { className: 'ac-fold-text' },
+              h('div', { className: 'ac-fold-title ac-fold-subtitle', style: { cursor: 'pointer' }, onClick: () => setConfigOpen((v) => !v) },
+                `${configOpen ? '▾' : '▸'} ${t('configRow')}`)),
+            h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
+              h(primitives.Button, { variant: 'outline', onClick: () => setConfigOpen((v) => !v) },
+                configOpen ? t('stateCollapse') : t('stateExpand')))),
+          configOpen ? h('div', { className: 'ac-fold-body' }, children) : null) : null)
     }
 
     /** 不可见会话子块 —— 嵌在「会话日志修复」分区里（2026-10-16 用户要求：紧致点，别单开顶级分区）。
@@ -2142,8 +2171,10 @@ window.__ModuleLoader__.load({
         },
       }, manualBusy === key ? t('running') : label)
 
-      /* 分区整体也折叠（2026-11-24 用户要求「会话日志修复都弄成这样」）：
-         标题行 = ▸ 会话日志修复，展开才显示描述与各子块；不再常驻一个标题卡片。 */
+      /* 分区不再整体折叠（2026-12-02 用户指出「会话日志修复被折叠到一起是错误的」）：
+         页面 = 一行说明 + 六个两段式折叠行（清理与体检/自动瘦身/扫描与校准频率/
+         不可见会话清理/子代理对话清理/版本家族与磁盘占用），与「会话与提示词」的
+         参考行同构；「会话日志修复」标题由宿主 settings.section 导航提供，页内不再重复一行。 */
       const head = null
 
       const buttons = h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
@@ -2231,7 +2262,8 @@ window.__ModuleLoader__.load({
         : h('div', { className: 'ac-row-desc' }, t('loadingPrefs'))
 
       return h('div', { className: 'ac-settings' },
-        h(Fold, { title: t('healNav'), desc: t('healDesc') }, body))
+        h('div', { className: 'ac-intro' }, t('healDesc')),
+        body)
     }
 
     function apply(ctx) {
@@ -2405,7 +2437,7 @@ window.__ModuleLoader__.load({
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            marker: 'adapter-client-9999.9.9-ldwglobal',
+            marker: 'adapter-client-9999.9.10-fold2stage',
             nested: nestedExitActive,
             fallback: typeof standaloneExitDispose === 'function',
             skExtraEntries,
