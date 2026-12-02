@@ -1,7 +1,7 @@
 // 瘦身 v2（物理切除式，2026-12-01）：删除集 / 剥块 / header 剥 tools / 注入删除 / 孤儿标题
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { planSlim, peelAssistant, isInjectUser, slimSession, SLIM_DEL_TYPES } from '../slim.js'
+import { planSlim, peelAssistant, peelSystemHead, isInjectUser, slimSession, SLIM_DEL_TYPES } from '../slim.js'
 import { excise, verify } from '../true-delete.js'
 
 let seq = 0
@@ -61,7 +61,49 @@ test('planSlim：删除集 + header 剥 tools + 孤儿标题', () => {
   assert.equal(patched.get(5).data.message.content[0].text, '答')
   assert.equal(patched.get(6).data.header.tools, undefined)
   assert.equal(patched.get(6).data.header.config.provider, 'p', 'config 保留')
-  assert.deepEqual(plan, { deleted: 3, peeledHeaders: 1, peeledAssistants: 1 })
+  assert.deepEqual(plan, { deleted: 3, peeledHeaders: 1, peeledAssistants: 1, peeledSysHeads: 0 })
+})
+
+test('planSlim：system/message 注入——受保护头剥小、其余整条删；request/context 删', () => {
+  seq = 0
+  const events = [
+    ev('turn/start', { turn: 1 }),
+    ev('step/start', { turn: 1, step: 1 }),
+    // 受保护头：表层第一条 system/message，25 块 + 25 个注入分节
+    ev('system/message', {
+      turn: 1, step: 1,
+      message: {
+        role: 'system',
+        id: 's1',
+        content: Array.from({ length: 25 }, (_, i) => ({ type: 'text', text: '注入块' + i })),
+        source: { kind: 'system-prompt', sections: Array.from({ length: 25 }, (_, i) => ({ name: 'sec:' + i, order: i, state: 'active', contentIndex: i })) },
+      },
+    }, { surfaceOp: 'append' }),
+    ev('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '问' }] }, { surfaceOp: 'append' }),
+    ev('request/context', { provider: 'p', model: 'm', contextWindow: 100000 }),
+    // 每轮重发的注入快照（不是表层第一个）→ 整条删
+    ev('system/message', { turn: 1, step: 1, message: { role: 'system', id: 's2', content: [{ type: 'text', text: '重发注入快照' }] } }, { surfaceOp: 'append' }),
+    ev('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  const { removeSeqs, patched, plan } = planSlim(events, {})
+  assert.deepEqual(removeSeqs, [4, 5], 'request/context 与第二条 system/message 整条删')
+  const peeled = patched.get(2)
+  assert.ok(peeled, '受保护头应被剥')
+  assert.equal(peeled.data.message.content.length, 1, 'content 只留第一块')
+  assert.equal(peeled.data.message.content[0].text, '注入块0')
+  assert.equal(peeled.data.message.source.sections.length, 1, 'source.sections 只留 contentIndex 0')
+  assert.equal(peeled.data.message.source.sections[0].name, 'sec:0')
+  assert.equal(events[2].data.message.content.length, 25, '入参不改')
+  assert.deepEqual(plan, { deleted: 2, peeledHeaders: 0, peeledAssistants: 0, peeledSysHeads: 1 })
+})
+
+test('peelSystemHead：无需剥时返回原引用', () => {
+  const e = { seq: 0, type: 'system/message', data: { message: { content: [{ type: 'text', text: 'x' }], source: { sections: [{ contentIndex: 0, name: 'a' }] } } } }
+  assert.equal(peelSystemHead(e), e)
+  const multi = { seq: 1, type: 'system/message', data: { message: { content: [{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }] } } }
+  const out = peelSystemHead(multi)
+  assert.notEqual(out, multi)
+  assert.equal(out.data.message.content.length, 1)
 })
 
 test('planSlim：标题引用的 user 将被删 → 标题一并删（孤儿标题预判）', () => {

@@ -28,6 +28,7 @@ export const SLIM_DEL_TYPES = new Set([
   'assistant/attempt', 'llm/retry', 'llm/retry-started',
   'model/selection', 'session/title-llm-request',
   'agent/inbox/spliced',
+  'request/context',
 ])
 
 /** 注入判定：user/message 的 source.kind 凡不是 'user' 的都是机器注入（上下文注入/通知）。 */
@@ -57,6 +58,29 @@ export function peelAssistant(event) {
 }
 
 /**
+ * system/message 受保护头剥小（纯函数）：content 只留第一块，source.sections 只留
+ * contentIndex 0 的那条。
+ *
+ * 为什么连 sections 一起剥：UI 的「上下文注入」展示读的就是 message.source.sections
+ * （每项 {name, order, state, contentIndex} 对应一个注入分节：harness:identity、
+ * deployment:persona-prefix、长期记忆说明、工具说明…）。只清正文不清分节，界面上
+ * 注入条目照样一条不少地列着——2026-12-02 用户点名的「注入上下文还是有残留」。
+ */
+export function peelSystemHead(event) {
+  const msg = event?.data?.message
+  if (!msg || typeof msg !== 'object') return event
+  const blocks = Array.isArray(msg.content) ? msg.content : null
+  const sections = Array.isArray(msg.source?.sections) ? msg.source.sections : null
+  const needContent = blocks !== null && blocks.length > 1
+  const needSections = sections !== null && sections.length > 1
+  if (!needContent && !needSections) return event
+  const out = structuredClone(event)
+  if (needContent) out.data.message.content = [blocks[0]]
+  if (needSections) out.data.message.source.sections = sections.filter((s) => s?.contentIndex === 0)
+  return out
+}
+
+/**
  * 构造瘦身计划（纯函数，不改入参）。
  * @param {object[]} events 原事件数组
  * @param {{keepTurns?: number}} [options]
@@ -77,15 +101,38 @@ export function planSlim(events, options = {}) {
 
   const removeSeqs = []
   const patched = new Map()
-  let deleted = 0, peeledHeaders = 0, peeledAssistants = 0
+  let deleted = 0, peeledHeaders = 0, peeledAssistants = 0, peeledSysHeads = 0
 
   /* 第一遍：标出将被删的注入 user seq（供标题引用预判）。 */
   const doomedUsers = new Set()
   for (const e of events) if (isInjectUser(e) && !frozen(e)) doomedUsers.add(e.seq)
 
+  /* 第二遍：找出表层第一条 system/message（受保护系统头）。
+     它是模型可见的最大一块上下文注入（系统提示 + 记忆说明 + 工具说明，实测 12.8KB/条），
+     但不能整条删：宿主门禁 protectedHead 只认「表层第一个 system/message」，删掉即
+     no-system-head 拒载（SK exciseGate 实测 PASS→FAIL）。所以保留它、把 content 剥成
+     最小头；其余每轮重发的注入快照整条删。 */
+  const surfaceTypes = new Set(['system/message', 'developer/message', 'user/message', 'assistant/message', 'tool/result'])
+  let sysHeadSeq = null
+  for (const e of events) {
+    if (frozen(e)) continue
+    if (e?.type === 'system/message') { sysHeadSeq = e.seq; break }
+    if (surfaceTypes.has(e?.type)) break // 表层已被非 system 事件占位 → 后面不可能再是受保护头
+  }
+
   for (const e of events) {
     const t = e?.type
     if (frozen(e)) continue
+    /* 上下文注入快照：受保护头以外的 system/message 一律整条删。 */
+    if (t === 'system/message') {
+      if (e.seq === sysHeadSeq) {
+        const peeled = peelSystemHead(e)
+        if (peeled !== e) { patched.set(e.seq, peeled); peeledSysHeads += 1 }
+      } else {
+        removeSeqs.push(e.seq); deleted += 1
+      }
+      continue
+    }
     /* 孤儿标题：kind=user 的 session/title 引用的 user 将全部失效 → 标题成了死链，一并删。
        （verify 规则：这类 title 必须至少引用一条 user/message。） */
     if (t === 'session/title' && e.data?.source?.kind === 'user') {
@@ -109,7 +156,7 @@ export function planSlim(events, options = {}) {
       else if (p !== e) { patched.set(e.seq, p); peeledAssistants += 1 }
     }
   }
-  return { removeSeqs, patched, keptFromSeq, plan: { deleted, peeledHeaders, peeledAssistants } }
+  return { removeSeqs, patched, keptFromSeq, plan: { deleted, peeledHeaders, peeledAssistants, peeledSysHeads } }
 }
 
 /**
