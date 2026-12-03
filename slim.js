@@ -109,6 +109,26 @@ export function planSlim(events, options = {}) {
   const patched = new Map()
   let deleted = 0, peeledHeaders = 0, peeledAssistants = 0, peeledSysHeads = 0
 
+  /* 第三遍（前置）：扫描 developer/message 的工具增删声明。
+     宿主校验（2026-12-03 实锤，app.asar 规则）：带 tool-addition 的 developer/message，
+     其 data.headerSeq 指向的 request/header 必须仍含有**恰好一个**同名工具——
+     剥 header.tools 时把声明引用的工具剥光 = stored log is corrupt（session-73d1e659 事故）。
+     所以：headerSeq -> 该 header 必须保留的工具名集合。 */
+  const headerKeepTools = new Map() // headerSeq -> Set(toolName)
+  for (const e of events) {
+    if (e?.type !== 'developer/message') continue
+    const hs = e.data?.headerSeq
+    if (!Number.isSafeInteger(hs)) continue
+    const content = e.data?.message?.content
+    if (!Array.isArray(content)) continue
+    for (const b of content) {
+      if (b?.type === 'tool-addition' && typeof b?.toolName === 'string') {
+        if (!headerKeepTools.has(hs)) headerKeepTools.set(hs, new Set())
+        headerKeepTools.get(hs).add(b.toolName)
+      }
+    }
+  }
+
   /* 第一遍：标出将被删的注入 user seq（供标题引用预判）。
      注入在任何轮（含保留区）都删——2026-12-03 用户令「所有的注入上下文都要清掉」。 */
   const doomedUsers = new Set()
@@ -141,8 +161,18 @@ export function planSlim(events, options = {}) {
     if (t === 'request/header') {
       const tools = e?.data?.header?.tools
       if (Array.isArray(tools) && tools.length > 0) {
+        const keep = headerKeepTools.get(e.seq)
         const out = structuredClone(e)
-        delete out.data.header.tools // 只剥工具目录快照；config/adapterDefaults/reason 保留
+        if (keep && keep.size > 0) {
+          /* 被引用的 header：只保留被 tool-addition 声明的工具（宿主要求恰好存在）。
+             若声明工具在原目录里找不到（数据本就不一致），保守整条不剥。 */
+          const kept = tools.filter((tl) => keep.has(tl?.name))
+          const missing = [...keep].filter((n) => !tools.some((tl) => tl?.name === n))
+          if (missing.length > 0) continue // 不剥，维持原文一致性
+          out.data.header.tools = kept
+        } else {
+          delete out.data.header.tools // 未被引用：工具目录快照整字段剥掉
+        }
         patched.set(e.seq, out)
         peeledHeaders += 1
       }
