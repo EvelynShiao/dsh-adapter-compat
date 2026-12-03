@@ -44,24 +44,32 @@ test('v2 全量瘦：tool 事件物理消失（无占位符）、verify 不新�
   assert.equal(r.problems.filter((p) => !baseK.has(norm(p))).length, 0)
 })
 
-test('A线 keepTurns=1：最近一轮原文保留，更早的切除', () => {
+test('A线 keepTurns=1：保留区只豁免真实 user + assistant 原文，工具链与注入照删', () => {
   const r = slimSession(file, { keepTurns: 1 })
   assert.equal(r.ok, true)
-  /* turn 3 的 tool 事件保留原文（按 data.turn 区分轮次——fixture 各轮正文相同） */
-  const left = r.slimmed.filter((e) => e.type === 'tool/result')
-  assert.deepEqual([...new Set(left.map((e) => e.data.turn))], [3], '只剩最后一轮的工具事件')
-  assert.ok(left[0].data.message.content[0].text.includes('第三行输出'))
-  /* turn 1/2 的被切除（整条不存在） */
-  assert.ok(!r.slimmed.some((e) => e.type === 'tool/result' && e.data.turn < 3))
+  /* 2026-12-03 用户令「所有的注入上下文都要清掉」：保留区只豁免真实 user 与
+     assistant 原文，工具链/注入/工具目录全部照删——不再有「最后一轮的工具事件」。 */
+  assert.equal(r.slimmed.filter((e) => e.type === 'tool/result').length, 0, 'tool/result 全部整条删（含保留区）')
+  assert.equal(r.slimmed.filter((e) => e.type === 'tool/call').length, 0, 'tool/call 全部整条删（含保留区）')
+  /* 真实 user 在保留区保留 */
+  const keptUsers = r.slimmed.filter((e) => e.type === 'user/message')
+  assert.ok(keptUsers.length >= 1, '真实 user 在保留区保留')
+  /* assistant 原文保留（含思考块，保留区唯一剩余价值） */
+  const keptAsst = r.slimmed.filter((e) => e.type === 'assistant/message')
+  assert.ok(keptAsst.length >= 1, 'assistant 在保留区保留')
   assert.ok(r.saved > 0)
   assert.equal(r.keptTurns, 1)
 })
 
-test('A线 keepTurns 大于总轮数：一条都不瘦（untouched）', () => {
+test('A线 keepTurns 大于总轮数：真实对话保留，注入与工具链仍被清', () => {
   const r = slimSession(file, { keepTurns: 99 })
   assert.equal(r.ok, true)
-  assert.equal(r.saved, 0)
-  assert.equal(r.untouched, true)
+  /* 2026-12-03 语义：保留区只豁免真实 user + assistant 原文，工具链/注入在保留区
+     也照删——keepTurns=99 时工具事件仍被清掉，但 saved 可以较小（fixture 体积小）。 */
+  assert.equal(r.slimmed.filter((e) => e.type === 'tool/call').length, 0, 'tool/call 全删')
+  assert.equal(r.slimmed.filter((e) => e.type === 'tool/result').length, 0, 'tool/result 全删')
+  /* 真实 user 全保留（keepTurns=99 覆盖全部轮） */
+  assert.ok(r.slimmed.filter((e) => e.type === 'user/message').length >= 1, '真实 user 保留')
 })
 
 test('瘦身产物仍过 verify（对基线不新增问题）', () => {

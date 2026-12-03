@@ -90,40 +90,45 @@ export function peelSystemHead(event) {
  */
 export function planSlim(events, options = {}) {
   const keepTurns = Number.isFinite(options.keepTurns) && options.keepTurns > 0 ? Math.floor(options.keepTurns) : 0
-  /* 保留边界：最近 keepTurns 个 turn 的起始 seq——这些及之后的事件全部不碰。
-     总轮数 ≤ keepTurns 时 keptFromSeq=0（从 0 号起全保留；frozen 判 e.seq>=0 恒真）。 */
+  /* 保留边界：最近 keepTurns 个 turn 的起始 seq。
+     总轮数 ≤ keepTurns 时 keptFromSeq=0（整个文件都在保留区）。 */
   let keptFromSeq = null
   if (keepTurns > 0) {
     const starts = events.filter((e) => e?.type === 'turn/start').map((e) => e.seq)
     keptFromSeq = starts.length > keepTurns ? starts[starts.length - keepTurns] : 0
   }
-  const frozen = (e) => keptFromSeq !== null && e.seq >= keptFromSeq
+  /* 保留区语义（2026-12-03 用户怒令「所有的注入上下文都没被清掉」后收紧）：
+     旧版把保留区整轮原封不动——keepTurns=10 时最近 10 轮的注入、header 工具目录、
+     工具链全被豁免，用户看到的就是这些（31 条 header/23 条注入大头在保留区）。
+     新语义：keepTurns 只豁免「对话正文」——真实 user、assistant 原文（含思考块，
+     这是保留区唯一剩余价值）、结构事件；注入/工具链/header/system 注入分节
+     照常删除与剥除，无论 keepTurns 多少。 */
+  const inKeepZone = (e) => keptFromSeq !== null && e.seq >= keptFromSeq
 
   const removeSeqs = []
   const patched = new Map()
   let deleted = 0, peeledHeaders = 0, peeledAssistants = 0, peeledSysHeads = 0
 
-  /* 第一遍：标出将被删的注入 user seq（供标题引用预判）。 */
+  /* 第一遍：标出将被删的注入 user seq（供标题引用预判）。
+     注入在任何轮（含保留区）都删——2026-12-03 用户令「所有的注入上下文都要清掉」。 */
   const doomedUsers = new Set()
-  for (const e of events) if (isInjectUser(e) && !frozen(e)) doomedUsers.add(e.seq)
+  for (const e of events) if (isInjectUser(e)) doomedUsers.add(e.seq)
 
   /* 第二遍：找出表层第一条 system/message（受保护系统头）。
      它是模型可见的最大一块上下文注入（系统提示 + 记忆说明 + 工具说明，实测 12.8KB/条），
      但不能整条删：宿主门禁 protectedHead 只认「表层第一个 system/message」，删掉即
      no-system-head 拒载（SK exciseGate 实测 PASS→FAIL）。所以保留它、把 content 剥成
-     最小头；其余每轮重发的注入快照整条删。 */
+     最小头；其余每轮重发的注入快照整条删。受保护头判定不受保留区影响。 */
   const surfaceTypes = new Set(['system/message', 'developer/message', 'user/message', 'assistant/message', 'tool/result'])
   let sysHeadSeq = null
   for (const e of events) {
-    if (frozen(e)) continue
     if (e?.type === 'system/message') { sysHeadSeq = e.seq; break }
     if (surfaceTypes.has(e?.type)) break // 表层已被非 system 事件占位 → 后面不可能再是受保护头
   }
 
   for (const e of events) {
     const t = e?.type
-    if (frozen(e)) continue
-    /* 上下文注入快照：受保护头以外的 system/message 一律整条删。 */
+    /* system/message 与 request/header 在保留区也处理（注入分节/工具目录照剥）。 */
     if (t === 'system/message') {
       if (e.seq === sysHeadSeq) {
         const peeled = peelSystemHead(e)
@@ -133,13 +138,6 @@ export function planSlim(events, options = {}) {
       }
       continue
     }
-    /* 孤儿标题：kind=user 的 session/title 引用的 user 将全部失效 → 标题成了死链，一并删。
-       （verify 规则：这类 title 必须至少引用一条 user/message。） */
-    if (t === 'session/title' && e.data?.source?.kind === 'user') {
-      const refs = Array.isArray(e.data?.messageSeqs) ? e.data.messageSeqs : []
-      if (!refs.some((s) => !doomedUsers.has(s))) { removeSeqs.push(e.seq); deleted += 1; continue }
-    }
-    if (SLIM_DEL_TYPES.has(t) || isInjectUser(e)) { removeSeqs.push(e.seq); deleted += 1; continue }
     if (t === 'request/header') {
       const tools = e?.data?.header?.tools
       if (Array.isArray(tools) && tools.length > 0) {
@@ -150,6 +148,22 @@ export function planSlim(events, options = {}) {
       }
       continue
     }
+    /* 保留区豁免（keepTurns 语义，2026-12-03 收紧后只豁免「对话正文」）：
+       真实 user 保留、assistant 原文保留（含思考块，保留区唯一剩余价值）。
+       注入/工具链/记录事件在保留区照删（上面已处理的不在此列）。 */
+    if (inKeepZone(e)) {
+      if (t === 'user/message' && e.data?.source?.kind === 'user') continue
+      if (t === 'assistant/message') continue
+      if (isInjectUser(e) || SLIM_DEL_TYPES.has(t)) { removeSeqs.push(e.seq); deleted += 1 }
+      continue
+    }
+    /* 孤儿标题：kind=user 的 session/title 引用的 user 将全部失效 → 标题成了死链，一并删。
+       （verify 规则：这类 title 必须至少引用一条 user/message。） */
+    if (t === 'session/title' && e.data?.source?.kind === 'user') {
+      const refs = Array.isArray(e.data?.messageSeqs) ? e.data.messageSeqs : []
+      if (!refs.some((s) => !doomedUsers.has(s))) { removeSeqs.push(e.seq); deleted += 1; continue }
+    }
+    if (SLIM_DEL_TYPES.has(t) || isInjectUser(e)) { removeSeqs.push(e.seq); deleted += 1; continue }
     if (t === 'assistant/message') {
       const p = peelAssistant(e)
       if (p === null) { removeSeqs.push(e.seq); deleted += 1 }
