@@ -109,24 +109,17 @@ export function planSlim(events, options = {}) {
   const patched = new Map()
   let deleted = 0, peeledHeaders = 0, peeledAssistants = 0, peeledSysHeads = 0
 
-  /* 第三遍（前置）：扫描 developer/message 的工具增删声明。
+  /* 第三遍（前置）：扫描 developer/message 的工具增删声明所引用的 header。
      宿主校验（2026-12-03 实锤，app.asar 规则）：带 tool-addition 的 developer/message，
      其 data.headerSeq 指向的 request/header 必须仍含有**恰好一个**同名工具——
      剥 header.tools 时把声明引用的工具剥光 = stored log is corrupt（session-73d1e659 事故）。
-     所以：headerSeq -> 该 header 必须保留的工具名集合。 */
-  const headerKeepTools = new Map() // headerSeq -> Set(toolName)
+     tool-removal 的语义宿主侧未知（可能有「不得存在」之类校验），无法从错误文案穷举，
+     所以统一保守：凡被 headerSeq 引用的 header 一律整条不剥。 */
+  const headerReferenced = new Set()
   for (const e of events) {
     if (e?.type !== 'developer/message') continue
     const hs = e.data?.headerSeq
-    if (!Number.isSafeInteger(hs)) continue
-    const content = e.data?.message?.content
-    if (!Array.isArray(content)) continue
-    for (const b of content) {
-      if (b?.type === 'tool-addition' && typeof b?.toolName === 'string') {
-        if (!headerKeepTools.has(hs)) headerKeepTools.set(hs, new Set())
-        headerKeepTools.get(hs).add(b.toolName)
-      }
-    }
+    if (Number.isSafeInteger(hs)) headerReferenced.add(hs)
   }
 
   /* 第一遍：标出将被删的注入 user seq（供标题引用预判）。
@@ -161,18 +154,13 @@ export function planSlim(events, options = {}) {
     if (t === 'request/header') {
       const tools = e?.data?.header?.tools
       if (Array.isArray(tools) && tools.length > 0) {
-        const keep = headerKeepTools.get(e.seq)
+        /* 被 headerSeq 引用的 header 整条不剥（2026-12-03 c38b4e8→本版再收紧）：
+           宿主对 tool-addition 校验「恰好一个同名工具」，对 tool-removal 可能还有
+           「不得存在」之类的语义无法从错误文案穷举——原文本来就合法，被引用的
+           header 保持原文最稳。未被引用的照旧 delete tools（体积大头）。 */
+        if (headerReferenced.has(e.seq)) continue
         const out = structuredClone(e)
-        if (keep && keep.size > 0) {
-          /* 被引用的 header：只保留被 tool-addition 声明的工具（宿主要求恰好存在）。
-             若声明工具在原目录里找不到（数据本就不一致），保守整条不剥。 */
-          const kept = tools.filter((tl) => keep.has(tl?.name))
-          const missing = [...keep].filter((n) => !tools.some((tl) => tl?.name === n))
-          if (missing.length > 0) continue // 不剥，维持原文一致性
-          out.data.header.tools = kept
-        } else {
-          delete out.data.header.tools // 未被引用：工具目录快照整字段剥掉
-        }
+        delete out.data.header.tools
         patched.set(e.seq, out)
         peeledHeaders += 1
       }

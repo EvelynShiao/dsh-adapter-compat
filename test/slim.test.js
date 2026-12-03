@@ -150,13 +150,13 @@ test('slimSession 全链：3 轮构造会话切除后 verify 不新增问题、�
   assert.ok(r.report.conflicts.length === 0)
 })
 
-test('planSlim：被 tool-addition 引用的 header 保留声明工具，其余 header 照剥', () => {
+test('planSlim：被 headerSeq 引用的 header 整条不剥，其余 header 照剥', () => {
   seq = 0
   const mkTool = (n) => ({ name: n, description: '工具 ' + n })
   const events = [
     ev('turn/start', { turn: 1 }),
     ev('step/start', { turn: 1, step: 1 }),
-    // header A：被 developer/message 引用（声明 list_agents）
+    // header A：被 developer/message 引用（tool-addition + tool-removal 混合声明）
     ev('request/header', { header: { config: { provider: 'p' }, tools: [mkTool('list_agents'), mkTool('bash'), mkTool('read')] } }),
     ev('developer/message', { headerSeq: 2, message: { role: 'developer', source: { kind: 'tool-registry' }, content: [{ type: 'tool-addition', toolName: 'list_agents' }, { type: 'tool-removal', toolName: 'bash' }] } }),
     ev('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '问' }] }, { surfaceOp: 'append' }),
@@ -166,26 +166,26 @@ test('planSlim：被 tool-addition 引用的 header 保留声明工具，其余 
   ]
   const { removeSeqs, patched } = planSlim(events, {})
   assert.deepEqual(removeSeqs, [], '本用例无整条删除')
-  const a = patched.get(2)
-  assert.ok(a, 'header A 应被处理')
-  assert.deepEqual(a.data.header.tools.map((t) => t.name), ['list_agents'], 'header A 只保留被声明的工具')
+  /* 被引用的 header 整条不剥（2026-12-03 收紧：宿主对 tool-addition 校验
+     「恰好一个同名工具」、对 tool-removal 语义未知——原文合法即保持原样） */
+  assert.equal(patched.get(2), undefined, 'header A 原样保留，不进 patched')
   const b = patched.get(5)
   assert.ok(b, 'header B 应被处理')
   assert.equal(b.data.header.tools, undefined, 'header B 的 tools 整字段剥掉')
 })
 
-test('planSlim：声明工具在原目录缺失时保守不剥（维持原文一致性）', () => {
+test('planSlim：tool-removal-only 的引用同样保护 header', () => {
   seq = 0
   const events = [
     ev('turn/start', { turn: 1 }),
     ev('step/start', { turn: 1, step: 1 }),
     ev('request/header', { header: { config: { provider: 'p' }, tools: [{ name: 'bash', description: 'x' }] } }),
-    ev('developer/message', { headerSeq: 2, message: { role: 'developer', source: { kind: 'tool-registry' }, content: [{ type: 'tool-addition', toolName: 'ghost_tool' }] } }),
+    ev('developer/message', { headerSeq: 2, message: { role: 'developer', source: { kind: 'tool-registry' }, content: [{ type: 'tool-removal', toolName: 'ghost_tool' }] } }),
     ev('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '问' }] }, { surfaceOp: 'append' }),
     ev('turn/end', { turn: 1, reason: { kind: 'completed' } }),
   ]
   const { patched } = planSlim(events, {})
-  assert.equal(patched.get(2), undefined, '声明工具缺失 → header 原样保留，不进 patched')
+  assert.equal(patched.get(2), undefined, '被引用 header 原样保留')
 })
 
 test('slimSession：digest 参数废除（传入被忽略，不再有占位符）', () => {
