@@ -10,7 +10,8 @@
  *   running agent 正在生成 → 手动操作先 stop-first（sessionController.cancel +
  *           轮询等停，学 delete-turn）；自动任务直接跳过
  */
-import { rmSync } from 'node:fs'
+import { rmSync, readdirSync, readFileSync, existsSync } from 'node:fs'
+import { zstdDecompressSync } from 'node:zlib'
 
 /** 运行态：'cold' | 'open' | 'running'；判定不了按 running（保守拒写）。 */
 export function sessionRuntimeState(ctx, sessionId) {
@@ -56,7 +57,13 @@ export async function stopRunningTurn(ctx, sessionId, { timeoutMs = 15000, pollM
  *   - cold：只清投影缓存（下次打开自然读新文件）
  *   - open：workspaceRegistry detach+attach（卸载内存实例→从新文件重载；dsh-sync
  *     落地补挂同款。副作用：正在看的该会话视图断开，客户端刷新即恢复）
+ *   attach 会用新文件重建写句柄，cursor 自动对齐新行数——这是活体路径不撕裂的关键，
+ *   缺了它（2026-12-02 17:45 实锤）宿主按旧内存续写，瘦身结果被写回覆盖。
  * 随后 sessions.refresh() 刷列表。
+ *
+ * resolveByPath 必须传**会话的工作区目录**（cwd），不是 workspace.json——
+ * 2026-12-03 定案：传错导致 resolve 静默失败、重挂从未执行（就是 17:45 事故根因）。
+ * cwd 来源：内存 live.header.cwd → 文件头帧 cwd → registry.list() 扫 sessionIds 退路。
  */
 export async function refreshAfterRewrite(ctx, sessionId, home) {
   const state = sessionRuntimeState(ctx, sessionId)
@@ -64,9 +71,16 @@ export async function refreshAfterRewrite(ctx, sessionId, home) {
     try {
       await ctx.inject(['workspaceRegistry'], async (svcs) => {
         const reg = svcs?.workspaceRegistry
-        const wsPath = `${home}/storages/workspace.json`
+        if (!reg) return
         let ws = null
-        try { ws = typeof reg?.resolveByPath === 'function' ? await reg.resolveByPath(wsPath) : null } catch { /* 没有按路径解析就跳过重挂 */ }
+        /* cwd 三级解析 */
+        let cwd = null
+        try { cwd = ctx.get('sessions')?.get?.(sessionId)?.header?.cwd ?? null } catch { /* ignore */ }
+        if (!cwd) cwd = readHeaderCwd(home, sessionId)
+        try { if (cwd && typeof reg.resolveByPath === 'function') ws = await reg.resolveByPath(cwd) } catch { /* fallthrough */ }
+        if (!ws && typeof reg.list === 'function') {
+          try { ws = reg.list().find((w) => Array.isArray(w?.sessionIds) && w.sessionIds.includes(sessionId)) ?? null } catch { /* ignore */ }
+        }
         if (ws) {
           try { await ws.detachSession(sessionId) } catch { /* 未挂载时 detach 失败无妨 */ }
           try { await ws.attachSession(sessionId) } catch { /* attach 失败留待下次打开自愈 */ }
@@ -79,6 +93,20 @@ export async function refreshAfterRewrite(ctx, sessionId, home) {
     const sessions = ctx?.get?.('sessions')
     if (typeof sessions?.refresh === 'function') await sessions.refresh()
   } catch { /* ignore */ }
+}
+
+/** 轻量读会话文件头帧的 cwd（只解第一帧第一行，不解全部事件）。 */
+function readHeaderCwd(home, sessionId) {
+  try {
+    for (const wsDir of readdirSync(`${home}/sessions`)) {
+      const file = `${home}/sessions/${wsDir}/${sessionId}/session.v4.jsonl.zstd`
+      if (!existsSync(file)) continue
+      const buf = readFileSync(file)
+      const head = zstdDecompressSync(buf.subarray(0, Math.min(buf.length, 65536))).toString('utf8').split('\n')[0]
+      return JSON.parse(head)?.cwd ?? null
+    }
+  } catch { /* ignore */ }
+  return null
 }
 
 function rmProjcache(home, sessionId) {
