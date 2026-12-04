@@ -109,6 +109,31 @@ export function planSlim(events, options = {}) {
   const patched = new Map()
   let deleted = 0, peeledHeaders = 0, peeledAssistants = 0, peeledSysHeads = 0
 
+  /* 第三遍（前置）：按 turn 收集 assistant/message，确定「每轮必须保留的那条」。
+     2026-12-04 用户实测：纯工具轮（assistant 只有 reasoning+tool-call、无 text）全被删后，
+     该轮只剩 user 没有 assistant 响应 → 会话看起来「只有自己发的消息」，新消息发不出去。
+     宿主本身就有 content:[] 的 assistant/message 形态（实测大会话 90 条先例），
+     所以无正文轮保留最后一条、content 剥成 [] 即可当响应锚点。 */
+  const assistantsByTurn = new Map() // turn -> [seq...]（只收 data.turn 是整数的）
+  for (const e of events) {
+    if (e?.type !== 'assistant/message') continue
+    const t = e.data?.turn
+    if (!Number.isSafeInteger(t)) continue
+    if (!assistantsByTurn.has(t)) assistantsByTurn.set(t, [])
+    assistantsByTurn.get(t).push(e.seq)
+  }
+  const keptAnchorSeq = new Set() // 必须无条件保留的 assistant/message
+  for (const [, seqs] of assistantsByTurn) {
+    const last = seqs[seqs.length - 1]
+    const hasText = (seq) => {
+      const e = events[seq]
+      const c = e?.data?.message?.content
+      return Array.isArray(c) && c.some((b) => b?.type === 'text' && typeof b.text === 'string' && b.text.trim() !== '')
+    }
+    /* 该轮没有任何一条 assistant 带正文 → 最后一条必须留（剥成空骨架） */
+    if (!seqs.some(hasText)) keptAnchorSeq.add(last)
+  }
+
   /* 第三遍（前置）：扫描 developer/message 的工具增删声明所引用的 header。
      宿主校验（2026-12-03 实锤，app.asar 规则）：带 tool-addition 的 developer/message，
      其 data.headerSeq 指向的 request/header 必须仍含有**恰好一个**同名工具——
@@ -186,6 +211,18 @@ export function planSlim(events, options = {}) {
     if (SLIM_DEL_TYPES.has(t) || isInjectUser(e)) { removeSeqs.push(e.seq); deleted += 1; continue }
     if (t === 'assistant/message') {
       const p = peelAssistant(e)
+      /* 空骨架锚点（2026-12-04）：该轮没有任何带正文的 assistant 时，最后一条必须保留，
+         否则轮里只剩 user 没有响应 → 会话「只有自己发的消息」，新消息发不出去。
+         保留形态与宿主自产的 content:[] assistant 一致（实测大会话 90 条先例），
+         同时清空 stream（chunk 记录是大头）。 */
+      if (p === null && keptAnchorSeq.has(e.seq)) {
+        const out = structuredClone(e)
+        out.data.message.content = []
+        if (out.data.stream !== undefined) out.data.stream = []
+        patched.set(e.seq, out)
+        peeledAssistants += 1
+        continue
+      }
       if (p === null) { removeSeqs.push(e.seq); deleted += 1 }
       else if (p !== e) { patched.set(e.seq, p); peeledAssistants += 1 }
     }
