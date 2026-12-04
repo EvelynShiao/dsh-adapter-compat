@@ -211,11 +211,18 @@ export function planSlim(events, options = {}) {
     if (SLIM_DEL_TYPES.has(t) || isInjectUser(e)) { removeSeqs.push(e.seq); deleted += 1; continue }
     if (t === 'assistant/message') {
       const p = peelAssistant(e)
-      /* 空骨架策略（2026-12-04 二次定案）：**不再造 content:[] 占位**。
-         用户点名「严格校验的会拒收」+「其他删除插件也可能有这问题」→ 真正的防线放在
-         发送层（adapter 的 egress 序列规范化：合并连续 user + 丢弃空 assistant），
-         与文件无关、四插件通吃。文件层只管物理瘦身，不为了「凑锚点」塞人造结构。
-         因此这里维持纯剥块语义：剥完无正文就整条删。 */
+      /* 空骨架锚点（2026-12-04）：该轮没有任何带正文的 assistant 时，最后一条必须保留，
+         否则轮里只剩 user 没有响应 → 会话「只有自己发的消息」，新消息发不出去。
+         保留形态与宿主自产的 content:[] assistant 一致（实测大会话 90 条先例），
+         同时清空 stream（chunk 记录是大头）。 */
+      if (p === null && keptAnchorSeq.has(e.seq)) {
+        const out = structuredClone(e)
+        out.data.message.content = []
+        if (out.data.stream !== undefined) out.data.stream = []
+        patched.set(e.seq, out)
+        peeledAssistants += 1
+        continue
+      }
       if (p === null) { removeSeqs.push(e.seq); deleted += 1 }
       else if (p !== e) { patched.set(e.seq, p); peeledAssistants += 1 }
     }
