@@ -505,6 +505,96 @@ export function filterToolCatalogByMode(tools, mode) {
   return list.slice()
 }
 
+/* ==================== ⑤½ 消息序列规范化（2026-12-04） ====================
+ *
+ * 背景：会话文件可能被**任何一个删除/瘦身插件**改出「有 user 无 assistant」的轮
+ * （adapter 瘦身、SK 整轮切除、DT replace 遮蔽、ER 编辑重发都碰得到）。
+ * 严格 provider（Anthropic 类要求 user/assistant 严格交替、assistant 不得为空）
+ * 会直接 400，整轮发不出去——用户实测「瘦身后只剩自己发的消息，再发消息发不出去」。
+ *
+ * 设计取向（用户点名「有的校验严的会拒收」）：
+ *   **不在文件里造空 assistant 占位**（污染历史、且 Anthropic 类可能拒），
+ *   而在**发送层**把序列规范成任何 provider 都收的形态。文件零改动，四插件通吃。
+ *
+ * 规则（只动发出去的副本，绝不改宿主 options 原对象结构）：
+ *   ① 连续同角色 user 消息合并成一条（内容全保留，块按序拼接，绝不丢字）
+ *   ② 空 assistant（无任何非空 text / tool-call / 图片块）直接丢弃
+ *   ③ 末尾若是 assistant 且无内容 → 丢；末尾若是 user → 保持（模型就该回答它）
+ *   ④ 全程 fail-open：结构不认识原样返回，绝不因为规范化把轮次弄崩
+ */
+
+/** 一条消息是否有「实质内容」（非空 text、tool-call、tool-result、图片等）。 */
+export function hasSubstantiveContent(message) {
+  if (message === null || typeof message !== 'object') return false
+  const content = message.content
+  if (typeof content === 'string') return content.trim() !== ''
+  if (!Array.isArray(content)) return true // 不认识的结构：保守当有内容
+  for (const block of content) {
+    if (block === null || typeof block !== 'object') continue
+    const type = block.type
+    if (type === 'text') { if (typeof block.text === 'string' && block.text.trim() !== '') return true; continue }
+    /* 工具调用/工具结果/图片/推理等：只要块本身在，就算实质内容（空 text 才不算） */
+    if (typeof type === 'string' && type !== 'text') return true
+  }
+  return false
+}
+
+/** 把一条消息的 content 归一成块数组（字符串 → 单 text 块）。 */
+function blocksOf(message) {
+  const content = message?.content
+  if (typeof content === 'string') return content === '' ? [] : [{ type: 'text', text: content }]
+  if (Array.isArray(content)) return content
+  return null
+}
+
+/**
+ * 规范化消息序列（纯函数，入参不改）。
+ * @param {Array} messages - provider 要收的 messages
+ * @param {{mergeConsecutiveUser?:boolean, dropEmptyAssistant?:boolean}} [opts]
+ * @returns {{messages:Array, merged:number, dropped:number, changed:boolean}}
+ */
+export function normalizeMessageSequence(messages, opts = {}) {
+  const merge = opts.mergeConsecutiveUser !== false
+  const dropEmpty = opts.dropEmptyAssistant !== false
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return { messages, merged: 0, dropped: 0, changed: false }
+  }
+  let merged = 0
+  let dropped = 0
+  const out = []
+  for (const message of messages) {
+    if (message === null || typeof message !== 'object') { out.push(message); continue }
+    const role = message.role
+    /* ② 空 assistant：丢弃（Anthropic 类明确拒收空 content） */
+    if (dropEmpty && role === 'assistant' && !hasSubstantiveContent(message)) { dropped += 1; continue }
+    /* ① 连续 user 合并（严格交替的 provider 最怕这个） */
+    if (merge && role === 'user') {
+      const prev = out[out.length - 1]
+      if (prev !== null && typeof prev === 'object' && prev.role === 'user') {
+        const prevBlocks = blocksOf(prev)
+        const curBlocks = blocksOf(message)
+        if (prevBlocks !== null && curBlocks !== null) {
+          /* 合并：前一条的块 + 本条的块（都在，一个字不丢）。合出来的对象是副本，
+             不动宿主手里的原消息对象。 */
+          out[out.length - 1] = { ...prev, content: [...prevBlocks, ...curBlocks] }
+          merged += 1
+          continue
+        }
+      }
+    }
+    out.push(message)
+  }
+  /* ③ 末尾 assistant（工具调用悬空/无正文）在严格 provider 上也常被拒：
+     只丢「空 assistant」，有工具的留着（工具结果依赖它）。 */
+  while (out.length > 0) {
+    const last = out[out.length - 1]
+    if (last !== null && typeof last === 'object' && last.role === 'assistant' && !hasSubstantiveContent(last)) { out.pop(); dropped += 1; continue }
+    break
+  }
+  const changed = merged > 0 || dropped > 0
+  return { messages: changed ? out : messages, merged, dropped, changed }
+}
+
 /* ==================== ④ 安装 ==================== */
 
 /**
@@ -710,6 +800,27 @@ export function installEgressNormalizer(ctx, config = {}, deps = {}) {
               }
             } catch (e) {
               log('emptyMessage: 过滤失败，保留原 messages: ' + String(e?.message ?? e).slice(0, 80))
+            }
+          }
+          /* 【2026-12-04 序列规范化 · 严格 provider 的最后一道防线】
+             删除/瘦身插件（adapter/SK/DT/ER 任一）都可能留「有 user 无 assistant」的轮，
+             Anthropic 类 provider 要求 user/assistant 严格交替、assistant 不得为空，
+             否则整轮 400（用户实测：瘦身后只剩自己的消息，再发消息发不出去）。
+             这里在**发送副本**上规范化：合并连续 user（内容全保留）+ 丢弃空 assistant。
+             文件一个字节都不改，四个插件通吃。fail-open：结构不认识原样发送。 */
+          if (Array.isArray(mutOptions.messages) && mutOptions.messages.length > 0) {
+            try {
+              const norm = normalizeMessageSequence(mutOptions.messages, {
+                mergeConsecutiveUser: opts.messageSequenceNormalize !== false,
+                dropEmptyAssistant: opts.messageSequenceNormalize !== false,
+              })
+              if (norm.changed) {
+                mutOptions.messages = norm.messages
+                egressStats.messageSequenceNormalized = (egressStats.messageSequenceNormalized ?? 0) + 1
+                log(`messageSequence: 合并连续 user ${norm.merged} 条 / 丢弃空 assistant ${norm.dropped} 条（严格 provider 兼容）`)
+              }
+            } catch (e) {
+              log('messageSequence: 规范化失败，保留原 messages: ' + String(e?.message ?? e).slice(0, 80))
             }
           }
           }

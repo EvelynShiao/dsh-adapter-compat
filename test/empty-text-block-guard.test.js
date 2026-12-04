@@ -165,7 +165,7 @@ test('content 为空字符串的 user 消息也被剔除', async () => {
   assert.equal(after.messages[0].content, '真问题')
 })
 
-test('不误伤：纯空格历史、带非 text 块、assistant 空消息一律保留', async () => {
+test('不误伤：纯空格历史、带非 text 块一律保留；空 assistant 由序列规范化丢弃', async () => {
   const handler = mount({ egressScope: 'all' })
   const options = {
     messages: [
@@ -173,13 +173,21 @@ test('不误伤：纯空格历史、带非 text 块、assistant 空消息一律�
       { role: 'user', content: '   ' },
       /* 带附件/图片块：不是空消息 */
       { role: 'user', content: [{ type: 'file', receiptId: 'r1' }] },
-      /* assistant 的空结构另有语义，不在本次过滤范围 */
+      /* assistant 空结构：2026-12-04 起由发送层序列规范化丢弃
+         （严格 provider——Anthropic 类——要求 assistant 非空，见 normalizeMessageSequence） */
       { role: 'assistant', content: '' },
       { role: 'user', content: '收尾提问' }
     ]
   }
   const after = await runCapturing(handler, [{ type: 'finish', reason: { kind: 'stop' } }], options)
-  assert.equal(after.messages.length, 4, '四类边界消息都不应被删')
+  /* 两条连续 user（纯空格 + 附件）会被序列规范化合并成一条，块全保留 */
+  assert.equal(after.messages.length, 1, '空 assistant 被丢、连续 user 合并成一条')
+  assert.ok(!after.messages.some((m) => m.role === 'assistant'), '空 assistant 不再发给 provider')
+  const merged = after.messages[0]
+  assert.equal(merged.role, 'user')
+  assert.ok(Array.isArray(merged.content), '合并后是块数组')
+  assert.ok(merged.content.some((b) => b.type === 'text' && b.text === '   '), '纯空格 user 保留')
+  assert.ok(merged.content.some((b) => b.type === 'file'), '附件消息保留')
 })
 
 test('全是空消息时不清空（fail-open，避免发出空请求）', async () => {
