@@ -103,7 +103,7 @@ import { healDeadAttachments } from './attachments.js'
 import { slimSession } from './slim.js'
 import { sessionRuntimeState, stopRunningTurn, refreshAfterRewrite } from './live-surgery.js'
 import { repairEvents, scanFile, describeGap, healStructure, healToolOrphans, scanToolOrphans } from './repair.js'
-import { installOrderRoute } from './order.js'
+import { installOrderRoute, orderSnapshot } from './order.js'
 import {
   installEgressNormalizer as installEgressNormalizerImpl,
   stripLeadingThinking as stripLeadingThinkingPure,
@@ -2696,7 +2696,7 @@ export async function slimSessionFile(ctx, sessionId, options = {}) {
 
 /** 列出会话供瘦身面板挑选：照桌面 UI 的结构与顺序分组（工作区→会话），带标题与体积。
  *  顺序取 workspace.json 的 global.workspaceIds（工作区）与 sessionIds（会话），与侧边栏一致。 */
-export function slimListSessions(home = dshHomeDir()) {
+export function slimListSessions(home = dshHomeDir(), ctx = null) {
   // id -> {file, sizeBytes}
   const fileById = new Map()
   for (const entry of listSessionFiles(home)) {
@@ -2714,6 +2714,37 @@ export function slimListSessions(home = dshHomeDir()) {
       return null
     } catch { return null }
   }
+  /* 顺序真源（2026-12-04 用户令「跟着我 UI 里的顺序排，不要按体积」）：
+     宿主 workspaceRegistry.list() 的 sessionIds 顺序与侧栏显示同源（order.js 也用它）。
+     旧实现读 workspace.json 的 tables/global.workspaceIds —— 那是落盘投影，顺序可能
+     落后于 registry（拖动过 / 新会话 unshift 过），面板看起来就和侧栏不一致。
+     拿不到 registry 才退回 workspace.json。 */
+  try {
+    if (ctx) {
+      const snap = orderSnapshot(ctx)
+      if (Array.isArray(snap?.workspaces) && snap.workspaces.length > 0) {
+        const out = []
+        const seen = new Set()
+        for (const w of snap.workspaces) {
+          const sessions = []
+          for (const sid of Array.isArray(w.sessionIds) ? w.sessionIds : []) {
+            const f = fileById.get(sid)
+            if (!f) continue
+            seen.add(sid)
+            // 标题：projcache 优先；没有投影时退用 registry 的 displayTitle
+            const fromReg = w.sessions?.find?.((x) => x?.id === sid)?.title
+            const title = readTitle(sid) ?? (typeof fromReg === 'string' && fromReg.trim() !== '' ? fromReg : null)
+            sessions.push({ id: sid, title, sizeBytes: f.sizeBytes })
+          }
+          if (sessions.length) out.push({ workspaceTitle: w.title ?? '(未命名)', workspacePath: w.path ?? '', sessions })
+        }
+        const orphans = []
+        for (const [sid, f] of fileById) if (!seen.has(sid)) orphans.push({ id: sid, title: readTitle(sid), sizeBytes: f.sizeBytes })
+        if (orphans.length) out.push({ workspaceTitle: '(未分组)', workspacePath: '', sessions: orphans })
+        return out
+      }
+    }
+  } catch { /* registry 不可用 → 走下面的 workspace.json 退路 */ }
   let doc = null
   try { doc = JSON.parse(readFileSync(home + '/storages/workspace.json', 'utf8')) } catch { /* ignore */ }
   const table = doc?.tables?.workspaces
@@ -2789,7 +2820,7 @@ export function installSlimRoute(ctx, config = {}) {
             try { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-transform' }); res.end(JSON.stringify(obj)) } catch { /* ignore */ }
           }
           if (req.method !== 'GET') return reply(405, { ok: false, error: 'method-not-allowed' })
-          try { return reply(200, { ok: true, value: slimListSessions() }) }
+          try { return reply(200, { ok: true, value: slimListSessions(dshHomeDir(), ctx) }) }
           catch (e) { return reply(500, { ok: false, error: String(e?.message ?? e) }) }
         },
       })

@@ -188,6 +188,20 @@ test('planSlim：tool-removal-only 的引用同样保护 header', () => {
   assert.equal(patched.get(2), undefined, '被引用 header 原样保留')
 })
 
+test('planSlim：空引用（手动命名）的 session/title 绝不删', () => {
+  seq = 0
+  const events = [
+    ev('turn/start', { turn: 1 }),
+    ev('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '问' }] }, { surfaceOp: 'append' }),
+    // 手动命名形态：kind=user + messageSeqs:[]（宿主校验要求两者同时成立）
+    ev('session/title', { title: '新的大肥鱼', messageSeqs: [], source: { kind: 'user' } }),
+    ev('assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'text', text: '答' }] } }, { surfaceOp: 'append' }),
+    ev('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  const { removeSeqs } = planSlim(events, {})
+  assert.ok(!removeSeqs.includes(2), '空 refs 的手动标题必须保留（2026-12-04 标题丢失事故）')
+})
+
 test('slimSession：digest 参数废除（传入被忽略，不再有占位符）', () => {
   seq = 0
   const events = [ev('turn/start', { turn: 1 }), ev('user/message', { source: { kind: 'user' }, message: { content: [{ type: 'text', text: 'hi' }] } }, { surfaceOp: 'append' }), ev('tool/call', { callId: 'c1' }), ev('tool/result', { message: { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'x' }] } }, { surfaceOp: 'append' }), ev('turn/end', { turn: 1, reason: { kind: 'completed' } })]

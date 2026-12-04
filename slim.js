@@ -175,11 +175,13 @@ export function planSlim(events, options = {}) {
       if (isInjectUser(e) || SLIM_DEL_TYPES.has(t)) { removeSeqs.push(e.seq); deleted += 1 }
       continue
     }
-    /* 孤儿标题：kind=user 的 session/title 引用的 user 将全部失效 → 标题成了死链，一并删。
-       （verify 规则：这类 title 必须至少引用一条 user/message。） */
+    /* 孤儿标题：**只有引用了 user 消息（refs 非空）**、且这些 user 将全部失效时才算孤儿。
+       空 refs 是「用户手动命名」形态（kind=user + messageSeqs:[]，宿主 §session/title
+       校验里两者必须同时成立），不是孤儿——2026-12-04 事故：旧判定对空 refs 也
+       `!refs.some(...)` = true → 手动标题全被删，四个大会话标题集体丢失。 */
     if (t === 'session/title' && e.data?.source?.kind === 'user') {
       const refs = Array.isArray(e.data?.messageSeqs) ? e.data.messageSeqs : []
-      if (!refs.some((s) => !doomedUsers.has(s))) { removeSeqs.push(e.seq); deleted += 1; continue }
+      if (refs.length > 0 && !refs.some((s) => !doomedUsers.has(s))) { removeSeqs.push(e.seq); deleted += 1; continue }
     }
     if (SLIM_DEL_TYPES.has(t) || isInjectUser(e)) { removeSeqs.push(e.seq); deleted += 1; continue }
     if (t === 'assistant/message') {
