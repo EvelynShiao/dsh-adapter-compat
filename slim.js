@@ -85,7 +85,16 @@ export function peelSystemHead(event) {
     const keepIdx = new Set([0])
     if (sections !== null) {
       for (const s of sections) {
+        /* contentIndex 与 noticeIndex 引用的块都必须保留——宿主 assertSystemSectionMetadata
+           会展开 noticeIndex 同样校验 0≤i<content.length（2026-12-05 bec674d2 seq6965：
+           源 4 块、noticeIndex:[2] 指向「The following replaces…」块，只按 contentIndex
+           保留把块 2 删掉 → noticeIndex 悬空 → invalid system section attribution）。 */
         if (Number.isSafeInteger(s?.contentIndex) && s.contentIndex >= 0 && s.contentIndex < blocks.length) keepIdx.add(s.contentIndex)
+        if (Array.isArray(s?.noticeIndex)) {
+          for (const ni of s.noticeIndex) {
+            if (Number.isSafeInteger(ni) && ni >= 0 && ni < blocks.length) keepIdx.add(ni)
+          }
+        }
       }
     }
     const sorted = [...keepIdx].sort((a, b) => a - b)
@@ -96,7 +105,13 @@ export function peelSystemHead(event) {
         .map((s) => {
           const next = Number.isSafeInteger(s?.contentIndex) ? remap.get(s.contentIndex) : undefined
           if (next === undefined) return null
-          return { ...s, contentIndex: next }
+          const copy = { ...s, contentIndex: next }
+          if (Array.isArray(s.noticeIndex)) {
+            const ni = s.noticeIndex.map((x) => (Number.isSafeInteger(x) ? remap.get(x) : undefined)).filter((x) => x !== undefined)
+            if (ni.length > 0) copy.noticeIndex = ni
+            else delete copy.noticeIndex
+          }
+          return copy
         })
         .filter(Boolean)
     }
