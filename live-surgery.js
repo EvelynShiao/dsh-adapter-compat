@@ -125,6 +125,7 @@ function rmProjcache(home, sessionId) {
 export async function applyInPlaceSlim(ctx, sessionId, file, r, deps = {}) {
   const writeSession = deps.writeSession
   const readSession = deps.readSession
+  const home = deps.home
   if (typeof writeSession !== 'function' || typeof readSession !== 'function') {
     return { ok: false, reason: 'missing-deps' }
   }
@@ -133,112 +134,80 @@ export async function applyInPlaceSlim(ctx, sessionId, file, r, deps = {}) {
   const agents = ctx?.get?.('agents')
   const agent = typeof agents?.get === 'function' ? agents.get(sessionId) : undefined
   const persistence = ctx?.get?.('sessionPersistence')
-  const handle = persistence?.tracker?.writers?.get?.(sessionId)
-  if (!live) return { ok: false, reason: 'no-live-session' }
-  if (!handle) return { ok: false, reason: 'no-writer-handle' }
-  if (!agent) return { ok: false, reason: 'no-agent' }
-  if (agent.status === 'running') return { ok: false, reason: 'agent-running' }
-  if (!Array.isArray(live.log)) return { ok: false, reason: 'no-log-array' }
+  const writers = persistence?.tracker?.writers
+  const handle = typeof writers?.get === 'function' ? writers.get(sessionId) : undefined
 
-  let Session
-  try {
-    ({ Session } = await import('@deepseek-ai/dsh-session'))
-  } catch (e) {
-    return { ok: false, reason: 'no-session-ctor: ' + String(e?.message ?? e).slice(0, 60) }
-  }
+  /* 只处理「宿主确实持有」的会话；running 由调用方 stop-first 拦住。 */
+  if (!live && !handle) return { ok: false, reason: 'not-held' }
+  if (agent?.status === 'running') return { ok: false, reason: 'agent-running' }
 
-  const initialLength = live.log.length
-  const initialLast = live.log.at(-1)
-
-  /* ① 落盘 + 读回（调用方已备份） */
+  /* ① 落盘（调用方已备份） */
   try { writeSession(file, r.header, r.slimmed) } catch (e) {
     return { ok: false, reason: 'write: ' + String(e?.message ?? e).slice(0, 60) }
   }
   const back = readSession(file)
-
-  /* ② 用宿主门禁重建实例 */
-  let rebuilt
-  try {
-    rebuilt = Session.fromRestore(sessionId, back.events, back.header, Number(handle.state?.inheritedEventCount ?? 0) || 0, 'detached', [])
-    /* fromRestore 会在末尾补一个 detached 的 session/end-seed；原地编辑不开启新生命周期，
-       把它摘掉（保留原文件里本就有的 seed 边界）。 */
-    const tail = rebuilt.log.at(-1)
-    if (rebuilt.log.length === back.events.length + 1 && tail?.seq === back.events.length &&
-        tail.type === 'session/end-seed' && tail.surfaceOp === undefined &&
-        tail.data && Object.keys(tail.data).length === 0) {
-      rebuilt.log.pop()
-    }
-    if (rebuilt.log.length !== back.events.length) {
-      return { ok: false, reason: 'rebuild-length-mismatch', fileWritten: true }
-    }
-  } catch (e) {
-    return { ok: false, reason: 'rebuild: ' + String(e?.message ?? e).slice(0, 80), fileWritten: true }
+  if (!back?.events) return { ok: false, reason: 'readback-failed', fileWritten: true }
+  if (!back.events.every((ev, i) => ev.seq === i)) {
+    return { ok: false, reason: 'readback-seq-not-dense', fileWritten: true }
   }
 
-  /* ③ 换内存（log 原地替换保持引用；surfaceManager 必须绑到同一个数组） */
+  /* ② **丢弃旧写句柄**——这是 92552af4 事故的真凶：
+         detach 不清理 tracker.writers，旧 cursor 会在之后把旧 seq 写回文件尾。
+         先删掉这一项，新句柄会从磁盘重新计算 cursor。 */
+  let writerDropped = false
   try {
-    live.log.length = 0
-    for (const ev of rebuilt.log) live.log.push(ev)
-    live.eventsSnapshot = undefined
-    live.surfaceManager = rebuilt.surfaceManager
-    try { live.surfaceManager.log = live.log } catch { /* 拿不到就靠自证兜底 */ }
-    live.firstLiveSeq = rebuilt.firstLiveSeq
+    if (typeof writers?.get === 'function' && writers.get(sessionId) !== undefined) {
+      if (typeof writers.delete === 'function') { writers.delete(sessionId); writerDropped = true }
+      else if (typeof writers.clear === 'function' && writers.size === 1) { writers.clear(); writerDropped = true }
+      else return { ok: false, reason: 'writer-not-droppable', fileWritten: true }
+    } else {
+      writerDropped = true // 本来就没有句柄
+    }
   } catch (e) {
-    return { ok: false, reason: 'swap: ' + String(e?.message ?? e).slice(0, 60), fileWritten: true }
+    return { ok: false, reason: 'writer-drop: ' + String(e?.message ?? e).slice(0, 50), fileWritten: true }
   }
 
-  /* ④ 作废投影 cells（增量状态只认事件流驱动，换 log 不会通知它们） */
-  let projectionsReset = 0
+  /* ③ 让 registry 卸载再挂载：attach 时宿主从磁盘重建 Session 与写句柄，
+        内存 log / surface / 投影 / 轮次计数全部跟着磁盘走。 */
+  let remounted = false
   try {
-    let registry
-    try { registry = ctx.get?.('sessionProjections') } catch { registry = undefined }
-    const regs = registry?.registrations?.values?.()
-    if (regs) {
-      for (const reg of regs) {
-        try { if (reg?.cells?.delete?.(live)) projectionsReset += 1 } catch { /* ignore */ }
+    await ctx.inject(['workspaceRegistry'], async (svcs) => {
+      const reg = svcs?.workspaceRegistry
+      if (!reg) return
+      let ws = null
+      let cwd = null
+      try { cwd = sessions?.get?.(sessionId)?.header?.cwd ?? null } catch { /* ignore */ }
+      if (!cwd) cwd = readHeaderCwd(home, sessionId)
+      try { if (cwd && typeof reg.resolveByPath === 'function') ws = await reg.resolveByPath(cwd) } catch { /* ignore */ }
+      if (!ws && typeof reg.list === 'function') {
+        try { ws = reg.list().find((w) => Array.isArray(w?.sessionIds) && w.sessionIds.includes(sessionId)) ?? null } catch { /* ignore */ }
       }
-    }
-  } catch { /* 拿不到就跳过：下次 reload 自愈 */ }
+      if (!ws) return
+      try { await ws.detachSession(sessionId) } catch { /* 未挂载无妨 */ }
+      try { await ws.attachSession(sessionId); remounted = true } catch { /* 失败留待下次打开 */ }
+    })
+  } catch { /* 宿主无 workspaceRegistry */ }
 
-  /* ⑤ 修正写游标（「已写到第 N 条」）——这一步缺了就会把旧 seq 写回文件尾 */
-  let cursorApplied = false
-  try {
-    if (handle.state && typeof handle.state === 'object') {
-      handle.state.cursor = back.events.length
-      handle.observedLength = back.events.length
-      cursorApplied = true
-    }
-  } catch { /* fallthrough */ }
-  if (!cursorApplied) return { ok: false, reason: 'cursor-unavailable', fileWritten: true }
+  try { rmProjcache(home, sessionId) } catch { /* ignore */ }
+  try { const svc = ctx?.get?.('sessions'); if (typeof svc?.refresh === 'function') await svc.refresh() } catch { /* ignore */ }
 
-  /* ⑥ 修正轮次计数器（决定下一条消息开第几轮） */
-  let lastTurn = null
-  try {
-    let maxTurn = 0
-    for (const ev of rebuilt.log) {
-      if (ev.type === 'turn/start' && Number.isSafeInteger(ev.data?.turn) && ev.data.turn > maxTurn) maxTurn = ev.data.turn
-    }
-    if (agent.phase?.kind === 'idle' || agent.phase?.kind === 'maintenance') {
-      lastTurn = { from: agent.phase.lastTurn, to: maxTurn }
-      agent.phase.lastTurn = maxTurn
-    }
-    try { if (typeof live.surface?.contentGeneration === 'number') agent.requestSurfaceGeneration = live.surface.contentGeneration } catch { /* ignore */ }
-  } catch { /* 改不动交给下次 reload */ }
+  /* ③.5 安全门：writer 已删但没能重新挂载 = 半死状态（内存没了、句柄没了）。
+     这种情况宁可让调用方回滚文件，也不要留下一个「打开了却写不进去」的会话。 */
+  if (!remounted) {
+    let stillLive = false
+    try { stillLive = sessions?.get?.(sessionId) !== undefined } catch { /* ignore */ }
+    if (stillLive) return { ok: false, reason: 'remount-failed', fileWritten: true }
+  }
 
-  /* ⑥.5 自证 */
+  /* ④ 自证：内存实例（若已重新挂上）与磁盘一致 */
   try {
     const check = readSession(file)
-    if (check.events.length !== back.events.length) throw new Error('disk-rows-mismatch')
-    if (!check.events.every((ev, i) => ev.seq === i)) throw new Error('seq-not-dense')
-    if (live.log.length !== back.events.length) throw new Error('mem-vs-disk-len')
-    if (live.surfaceManager?.log !== live.log) throw new Error('surfaceManager-unbound')
+    if (!check.events.every((ev, i) => ev.seq === i)) throw new Error('disk-seq-not-dense')
+    const after = sessions?.get?.(sessionId)
+    if (after && Array.isArray(after.log) && after.log.length !== check.events.length) throw new Error('mem-vs-disk-len')
   } catch (e) {
     return { ok: false, reason: 'verify: ' + String(e?.message ?? e).slice(0, 60), fileWritten: true }
   }
 
-  /* 清理投影缓存文件（第三个渲染器冷启动时只读它；home 由调用方通过 deps 传入） */
-  if (typeof deps.home === 'string' && deps.home) {
-    try { rmProjcache(deps.home, sessionId) } catch { /* ignore */ }
-  }
-  return { ok: true, mode: 'in-place', projectionsReset, lastTurn, rowsAfter: back.events.length }
+  return { ok: true, mode: 'in-place', writerDropped, remounted, rowsAfter: back.events.length }
 }
