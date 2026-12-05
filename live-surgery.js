@@ -199,12 +199,22 @@ export async function applyInPlaceSlim(ctx, sessionId, file, r, deps = {}) {
     if (stillLive) return { ok: false, reason: 'remount-failed', fileWritten: true }
   }
 
-  /* ④ 自证：内存实例（若已重新挂上）与磁盘一致 */
+  /* ④ 自证：内存实例（若已重新挂上）与磁盘一致。
+     attach 走的是宿主的 fromRestore，它会在尾部追加一个 detached 的 session/end-seed
+     （与 SK 六步里摘掉的那个同源）——所以内存比磁盘多 1 行是**正常形态**，
+     只要不是多出很多（说明 attach 没真正重建、还留着旧 log）。 */
+  await new Promise((resolve) => setTimeout(resolve, 300))
   try {
     const check = readSession(file)
     if (!check.events.every((ev, i) => ev.seq === i)) throw new Error('disk-seq-not-dense')
     const after = sessions?.get?.(sessionId)
-    if (after && Array.isArray(after.log) && after.log.length !== check.events.length) throw new Error('mem-vs-disk-len')
+    if (after && Array.isArray(after.log)) {
+      const memLen = after.log.length
+      const diskLen = check.events.length
+      if (memLen !== diskLen && memLen !== diskLen + 1) {
+        return { ok: false, reason: `verify: mem-vs-disk-len(mem=${memLen},disk=${diskLen})`, fileWritten: true }
+      }
+    }
   } catch (e) {
     return { ok: false, reason: 'verify: ' + String(e?.message ?? e).slice(0, 60), fileWritten: true }
   }
