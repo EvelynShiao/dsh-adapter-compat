@@ -134,6 +134,21 @@ export function planSlim(events, options = {}) {
     if (!seqs.some(hasText)) keptAnchorSeq.add(last)
   }
 
+  /* 第三遍（前置）：收集「被压缩摘要遮蔽的表层节点」——这些事件只许剥内容、不许删事件。
+     2026-12-05 全库验收实锤（43816372/ba5abcb5）：compaction/summary 的 shadowedSeqs
+     必须恰好构成当前 surface 上的一段连续 span（宿主 verify 硬规则）。删掉其中任一
+     表层节点，这段 span 就断 → verify 报「shadowedSeqs 与当前表层区间不一致」。
+     这些节点本来就被摘要遮蔽、模型看不到，删它们只省文件体积；保护它们换绝对安全。
+     进一步（实测保护单个节点仍会因表层整体收缩而断）：**只要有压缩摘要，就整体不删事件**，
+     只做剥块瘦身——surface 完全不动，span 恒成立。 */
+  const hasCompaction = events.some((e) => e?.type === 'compaction/summary' || e?.type === 'compaction/prune')
+  const protectedByCompaction = new Set()
+  for (const e of events) {
+    if (e?.type !== 'compaction/summary' && e?.type !== 'compaction/prune') continue
+    const sh = e.data?.shadowedSeqs
+    if (Array.isArray(sh)) for (const seq of sh) if (Number.isSafeInteger(seq)) protectedByCompaction.add(seq)
+  }
+
   /* 第三遍（前置）：扫描 developer/message 的工具增删声明所引用的 header。
      宿主校验（2026-12-03 实锤，app.asar 规则）：带 tool-addition 的 developer/message，
      其 data.headerSeq 指向的 request/header 必须仍含有**恰好一个**同名工具——
@@ -166,6 +181,22 @@ export function planSlim(events, options = {}) {
 
   for (const e of events) {
     const t = e?.type
+    /* 被压缩摘要遮蔽的节点：只剥内容、绝不删事件（保 compaction span 连续，见上方注释）。 */
+    if (protectedByCompaction.has(e.seq)) {
+      if (t === 'request/header') {
+        const tools = e?.data?.header?.tools
+        if (Array.isArray(tools) && tools.length > 0 && !headerReferenced.has(e.seq)) {
+          const out = structuredClone(e)
+          delete out.data.header.tools
+          patched.set(e.seq, out)
+          peeledHeaders += 1
+        }
+      } else if (t === 'assistant/message') {
+        const p = peelAssistant(e)
+        if (p !== null && p !== e) { patched.set(e.seq, p); peeledAssistants += 1 }
+      }
+      continue
+    }
     /* system/message 与 request/header 在保留区也处理（注入分节/工具目录照剥）。 */
     if (t === 'system/message') {
       if (e.seq === sysHeadSeq) {
@@ -227,7 +258,36 @@ export function planSlim(events, options = {}) {
       else if (p !== e) { patched.set(e.seq, p); peeledAssistants += 1 }
     }
   }
-  return { removeSeqs, patched, keptFromSeq, plan: { deleted, peeledHeaders, peeledAssistants, peeledSysHeads } }
+  /* 含压缩摘要的会话：surface 一个事件都不能删（否则 summary 的连续 span 断裂），
+     assistant/message 也不能剥块（tool-call 宣告必须与 tool/call 事件一一对应，
+     剥掉宣告块会 call-noadv）——只允许剥 request/header.tools 和 system 注入分节。 */
+  if (hasCompaction && removeSeqs.length > 0) {
+    for (const s of removeSeqs) {
+      const e = events.find((x) => x.seq === s)
+      if (e?.type === 'request/header' && !headerReferenced.has(e.seq)) {
+        const tools = e?.data?.header?.tools
+        if (Array.isArray(tools) && tools.length > 0) {
+          const out = structuredClone(e)
+          delete out.data.header.tools
+          patched.set(e.seq, out)
+          peeledHeaders += 1
+        }
+      } else if (e?.type === 'system/message') {
+        const p = peelSystemHead(e)
+        if (p && p !== e) { patched.set(e.seq, p); peeledSysHeads += 1 }
+      }
+    }
+    removeSeqs.length = 0
+    deleted = 0
+  }
+  /* 撤销 assistant 剥块：保留 tool/call 事件时，其宣告块必须原样留在 assistant 里
+     （否则 tool/call 无宣告 → call-noadv）。主循环可能已把剥块塞进 patched，这里回滚。 */
+  if (hasCompaction) {
+    for (const k of [...patched.keys()]) {
+      if (patched.get(k)?.type === 'assistant/message') { patched.delete(k); peeledAssistants = Math.max(0, peeledAssistants - 1) }
+    }
+  }
+  return { removeSeqs, patched, keptFromSeq, plan: { deleted, peeledHeaders, peeledAssistants, peeledSysHeads }, hasCompaction }
 }
 
 /**
