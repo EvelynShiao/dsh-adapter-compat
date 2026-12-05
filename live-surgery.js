@@ -13,17 +13,23 @@
 import { rmSync, readdirSync, readFileSync, existsSync } from 'node:fs'
 import { zstdDecompressSync } from 'node:zlib'
 
-/** 运行态：'cold' | 'open' | 'running'；判定不了按 running（保守拒写）。 */
+/** 运行态：'cold' | 'open' | 'running'；判定不了按 running（保守拒写）。
+ *  2026-12-05 收紧为**三服务判定**：sessions / agents / persistence.tracker.writers
+ *  任一持有该会话都算非 cold——92552af4 事故实锤：sessions 表不含 ≠ 宿主没持有，
+ *  tracker.writers 的旧 cursor 会把脏 seq 写回文件尾（detach+attach 也清不掉它）。 */
 export function sessionRuntimeState(ctx, sessionId) {
   try {
     const agents = ctx?.get?.('agents')
     const agent = typeof agents?.get === 'function' ? agents.get(sessionId) : undefined
     if (agent?.status === 'running') return 'running'
+    const persistence = ctx?.get?.('sessionPersistence')
+    const handle = persistence?.tracker?.writers?.get?.(sessionId)
     const sessions = ctx?.get?.('sessions')
     const live = typeof sessions?.get === 'function' ? sessions.get(sessionId) : undefined
-    return live !== undefined ? 'open' : 'cold'
+    if (live !== undefined || agent !== undefined || handle !== undefined) return 'open'
+    return 'cold'
   } catch {
-    return 'running' // 判定不了 = 当它正在跑（旧 isSessionLive 同款保守方向）
+    return 'running' // 判定不了 = 当它正在跑（保守拒写）
   }
 }
 
@@ -66,33 +72,12 @@ export async function stopRunningTurn(ctx, sessionId, { timeoutMs = 15000, pollM
  * cwd 来源：内存 live.header.cwd → 文件头帧 cwd → registry.list() 扫 sessionIds 退路。
  */
 export async function refreshAfterRewrite(ctx, sessionId, home) {
-  const state = sessionRuntimeState(ctx, sessionId)
-  /* 2026-12-05 用户实锤「瘦身不及时生效」最后一块拼图：**冷会话写盘也必须重挂**。
-     旧逻辑只对 open 重挂——但 sessions.get()===undefined ≠ 宿主没有该会话的旧状态：
-     agent/持久化层可能仍持有旧内存（UI 显示的注入/工具更新就是它，92552af4 实锤）。
-     detach 幂等（没挂载就空操作），attach 从磁盘加载（dsh-sync 落地补挂同款）——
-     对「宿主不认识」的会话同样安全；running 已被上游 stop-first/skip 拦住。 */
-  if (state !== 'running') {
-    try {
-      await ctx.inject(['workspaceRegistry'], async (svcs) => {
-        const reg = svcs?.workspaceRegistry
-        if (!reg) return
-        let ws = null
-        /* cwd 三级解析 */
-        let cwd = null
-        try { cwd = ctx.get('sessions')?.get?.(sessionId)?.header?.cwd ?? null } catch { /* ignore */ }
-        if (!cwd) cwd = readHeaderCwd(home, sessionId)
-        try { if (cwd && typeof reg.resolveByPath === 'function') ws = await reg.resolveByPath(cwd) } catch { /* fallthrough */ }
-        if (!ws && typeof reg.list === 'function') {
-          try { ws = reg.list().find((w) => Array.isArray(w?.sessionIds) && w.sessionIds.includes(sessionId)) ?? null } catch { /* ignore */ }
-        }
-        if (ws) {
-          try { await ws.detachSession(sessionId) } catch { /* 未挂载时 detach 失败无妨 */ }
-          try { await ws.attachSession(sessionId) } catch { /* attach 失败留待下次打开自愈 */ }
-        }
-      })
-    } catch { /* 宿主无 workspaceRegistry 时退化为只刷列表 */ }
-  }
+  /* 2026-12-05 终局撤回：detach+attach 重挂被实锤**不可靠**——workspaceRegistry 的
+     detach 不会清理 agent/持久化层的旧写句柄，新旧 writer 并存写回 → seq 断层
+     （session-92552af4 corrupt：released v2 row 8210 has seq gap expected 8210 got 8223）。
+     「及时生效」的正解是 SK physicallyExciseLive 式的原地手术（换内存 log + 显式修
+     cursor + 清 cells + 重置 lastTurn），待单独移植；在移植之前，瘦身只允许写
+     宿主**完全不持有**的会话（三服务判定，见 sessionRuntimeState），绝不竞争。 */
   try { rmProjcache(home, sessionId) } catch { /* ignore */ }
   try {
     const sessions = ctx?.get?.('sessions')

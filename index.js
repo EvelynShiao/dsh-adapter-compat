@@ -101,7 +101,7 @@ import { guardSessionFile, probeProtectedHead } from './head-guard.js'
 import { installWireTap, recordWireRequest, healBlankToolResults } from './wire-tap.js'
 import { healDeadAttachments } from './attachments.js'
 import { slimSession } from './slim.js'
-import { sessionRuntimeState, stopRunningTurn, refreshAfterRewrite } from './live-surgery.js'
+import { sessionRuntimeState, refreshAfterRewrite } from './live-surgery.js'
 import { repairEvents, scanFile, describeGap, healStructure, healToolOrphans, scanToolOrphans } from './repair.js'
 import { installOrderRoute, orderSnapshot } from './order.js'
 import { uiOrderPlan, orderUngrouped, orderByRecency, reconcileManualOrder, sectionMembers, fileMtimeOf, readManualOrderView } from './ui-order.js'
@@ -2663,9 +2663,19 @@ export async function slimSessionFile(ctx, sessionId, options = {}) {
   const located = listSessionFiles(home).find((x) => x.id === sessionId)
   if (!located) throw Object.assign(new Error('session file not found'), { code: 'NOT_FOUND' })
   const state = sessionRuntimeState(ctx, sessionId)
-  if (state === 'running') {
-    if (auto) throw Object.assign(new Error('session is generating; skipped by auto-slim'), { code: 'SESSION_BUSY' })
-    await stopRunningTurn(ctx, sessionId) // 手动：停轮是点击的一部分（delete-turn 同款）
+  /* 2026-12-05 终局语义：瘦身**只写宿主完全不持有的会话**（cold）。open/running 一律
+     拒绝——直接改文件与宿主内存竞争已被两次事故实锤（73d1e659 注入残留、92552af4
+     seq 断层 corrupt）。活体瘦身待 SK physicallyExciseLive 式原地手术移植后再开。 */
+  if (state !== 'cold') {
+    if (auto) throw Object.assign(new Error('session is not cold; skipped by auto-slim'), { code: 'SESSION_BUSY' })
+    throw Object.assign(
+      new Error(
+        state === 'running'
+          ? '该会话正在生成中；请先停止回复或切换走，再瘦身'
+          : '该会话仍被宿主占用（打开过/有写句柄残留）；请切换到其他会话或重启 DSH 后再瘦身'
+      ),
+      { code: state === 'running' ? 'SESSION_BUSY' : 'SESSION_HELD' }
+    )
   }
   const r = slimSession(located.file, { keepTurns: options.keepTurns })
   if (!r.ok) {
@@ -2850,7 +2860,7 @@ export function installSlimRoute(ctx, config = {}) {
           return reply(200, result)
         } catch (error) {
           const msg = String(error?.message ?? error)
-          const code = error?.code === 'SESSION_LIVE' || error?.code === 'SESSION_BUSY' || error?.code === 'STOP_FAILED' || error?.code === 'STOP_TIMEOUT' ? 409 : error?.code === 'NOT_FOUND' ? 404 : 400
+          const code = error?.code === 'SESSION_LIVE' || error?.code === 'SESSION_BUSY' || error?.code === 'STOP_FAILED' || error?.code === 'STOP_TIMEOUT' || error?.code === 'SESSION_HELD' ? 409 : error?.code === 'NOT_FOUND' ? 404 : 400
           appendCompatLog(`slim route FAILED(${code}): ${msg.slice(0, 200)}`)
           return reply(code, { ok: false, error: msg, problems: error?.problems })
         }
@@ -2983,7 +2993,7 @@ export function installAutoSlim(ctx) {
           if (r.saved > 0) done.push({ id: entry.id, saved: r.saved })
         } catch (e) {
           const code = e?.code
-          if (code === 'SESSION_BUSY' || code === 'SESSION_LIVE' || code === 'NOT_FOUND') continue
+          if (code === 'SESSION_BUSY' || code === 'SESSION_HELD' || code === 'SESSION_LIVE' || code === 'NOT_FOUND') continue
           appendCompatLog(`auto-slim ${entry.id.slice(0, 18)} failed: ` + String(e?.message ?? e).slice(0, 120))
         }
       }
