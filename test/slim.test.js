@@ -89,12 +89,41 @@ test('planSlim：system/message 注入——受保护头剥小、其余整条删
   assert.deepEqual(removeSeqs, [4, 5], 'request/context 与第二条 system/message 整条删')
   const peeled = patched.get(2)
   assert.ok(peeled, '受保护头应被剥')
-  assert.equal(peeled.data.message.content.length, 1, 'content 只留第一块')
-  assert.equal(peeled.data.message.content[0].text, '注入块0')
-  assert.equal(peeled.data.message.source.sections.length, 1, 'source.sections 只留 contentIndex 0')
-  assert.equal(peeled.data.message.source.sections[0].name, 'sec:0')
+  /* 2026-12-05：sections 用 contentIndex 指向具体块，宿主校验要求 contentIndex <
+     content.length（否则 invalid system section attribution）。本 fixture 的 25 个
+     section 引用了全部 25 块 → 一块都不能删，剥块退化为 no-op（结构安全优先）。 */
+  assert.equal(peeled.data.message.content.length, 25, '被 sections 引用的块全部保留')
+  assert.equal(peeled.data.message.source.sections.length, 25, 'sections 全保留')
   assert.equal(events[2].data.message.content.length, 25, '入参不改')
   assert.deepEqual(plan, { deleted: 2, peeledHeaders: 0, peeledAssistants: 0, peeledSysHeads: 1 })
+})
+
+test('peelSystemHead：sections 只引用部分块时，保留被引用的块并重映射 contentIndex', () => {
+  /* bec674d2 seq391 实测形态：2 块 content + 1 个 section 指向 contentIndex 1。
+     旧实现在剥成 1 块后留下 contentIndex 1 → 宿主报 invalid system section attribution。 */
+  const ev = {
+    seq: 391, type: 'system/message',
+    data: {
+      message: {
+        role: 'system', id: 'x',
+        content: [{ type: 'text', text: 'A' }, { type: 'text', text: 'B' }],
+        source: { kind: 'system-prompt', sections: [{ name: 'ops:2', order: 1, state: 'active', contentIndex: 1, noticeIndex: [0] }] },
+      },
+    },
+  }
+  const out = peelSystemHead(ev)
+  assert.notEqual(out, ev, '应被处理')
+  assert.deepEqual(out.data.message.content.map((b) => b.text), ['A', 'B'], '块 0 与块 1 都保留（块 0 兜底）')
+  assert.equal(out.data.message.source.sections[0].contentIndex, 1, 'contentIndex 仍合法（< 2）')
+  assert.ok(ev.data.message.content.length === 2, '入参不改')
+
+  /* 3 块 + 只引用块 2 → 块 1 可删，contentIndex 重映射 2→1 */
+  const ev2 = structuredClone(ev)
+  ev2.data.message.content = [{ type: 'text', text: 'A' }, { type: 'text', text: 'B' }, { type: 'text', text: 'C' }]
+  ev2.data.message.source.sections = [{ name: 'ops:2', order: 1, state: 'active', contentIndex: 2 }]
+  const out2 = peelSystemHead(ev2)
+  assert.deepEqual(out2.data.message.content.map((b) => b.text), ['A', 'C'], '留下块 0 与块 2')
+  assert.equal(out2.data.message.source.sections[0].contentIndex, 1, '重映射到新下标 1')
 })
 
 test('peelSystemHead：无需剥时返回原引用', () => {

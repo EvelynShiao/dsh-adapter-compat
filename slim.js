@@ -75,7 +75,33 @@ export function peelSystemHead(event) {
   const needSections = sections !== null && sections.length > 1
   if (!needContent && !needSections) return event
   const out = structuredClone(event)
-  if (needContent) out.data.message.content = [blocks[0]]
+  if (needContent) {
+    /* 2026-12-05 修复：不能无条件只留 blocks[0]。system/message 的 source.sections
+       用 contentIndex 指向具体块，宿主校验要求 contentIndex < content.length
+       （assertSystemSectionMetadata：越界即「invalid system section attribution」）。
+       实测 bec674d2 seq391：源 2 块 + contentIndex 1（合法），剥成 1 块后越界 → corrupt。
+       正解：sections 引用了哪些块就留哪些块（按 contentIndex 升序去重），
+       再把 sections 的 contentIndex 重映射到新下标。 */
+    const keepIdx = new Set([0])
+    if (sections !== null) {
+      for (const s of sections) {
+        if (Number.isSafeInteger(s?.contentIndex) && s.contentIndex >= 0 && s.contentIndex < blocks.length) keepIdx.add(s.contentIndex)
+      }
+    }
+    const sorted = [...keepIdx].sort((a, b) => a - b)
+    out.data.message.content = sorted.map((i) => blocks[i])
+    if (sections !== null) {
+      const remap = new Map(sorted.map((orig, next) => [orig, next]))
+      out.data.message.source.sections = sections
+        .map((s) => {
+          const next = Number.isSafeInteger(s?.contentIndex) ? remap.get(s.contentIndex) : undefined
+          if (next === undefined) return null
+          return { ...s, contentIndex: next }
+        })
+        .filter(Boolean)
+    }
+    return out
+  }
   if (needSections) out.data.message.source.sections = sections.filter((s) => s?.contentIndex === 0)
   return out
 }
@@ -188,6 +214,10 @@ export function planSlim(events, options = {}) {
         if (Array.isArray(tools) && tools.length > 0 && !headerReferenced.has(e.seq)) {
           const out = structuredClone(e)
           delete out.data.header.tools
+          /* 宿主要求 adapterDefaults 的键必须存在于 config（表示「取适配器默认值」）。剥掉 tools 后
+             必须同步清 adapterDefaults.tools，否则该 header 变 invalid adapterDefaults
+             （2026-12-05 实锤：4c9ad3cf seq7435 只清 config.reasoningEffort、漏清 adapterDefaults → corrupt）。 */
+          if (out.data.header.adapterDefaults && Object.hasOwn(out.data.header.adapterDefaults, 'tools')) delete out.data.header.adapterDefaults.tools
           patched.set(e.seq, out)
           peeledHeaders += 1
         }
@@ -217,6 +247,10 @@ export function planSlim(events, options = {}) {
         if (headerReferenced.has(e.seq)) continue
         const out = structuredClone(e)
         delete out.data.header.tools
+        /* 宿主要求 adapterDefaults 的键必须存在于 config（表示「取适配器默认值」）。剥掉 tools 后
+           必须同步清 adapterDefaults.tools，否则该 header 变 invalid adapterDefaults
+           （2026-12-05 实锤：4c9ad3cf seq7435 只清 config.reasoningEffort、漏清 adapterDefaults → corrupt）。 */
+        if (out.data.header.adapterDefaults && Object.hasOwn(out.data.header.adapterDefaults, 'tools')) delete out.data.header.adapterDefaults.tools
         patched.set(e.seq, out)
         peeledHeaders += 1
       }
@@ -269,6 +303,10 @@ export function planSlim(events, options = {}) {
         if (Array.isArray(tools) && tools.length > 0) {
           const out = structuredClone(e)
           delete out.data.header.tools
+          /* 宿主要求 adapterDefaults 的键必须存在于 config（表示「取适配器默认值」）。剥掉 tools 后
+             必须同步清 adapterDefaults.tools，否则该 header 变 invalid adapterDefaults
+             （2026-12-05 实锤：4c9ad3cf seq7435 只清 config.reasoningEffort、漏清 adapterDefaults → corrupt）。 */
+          if (out.data.header.adapterDefaults && Object.hasOwn(out.data.header.adapterDefaults, 'tools')) delete out.data.header.adapterDefaults.tools
           patched.set(e.seq, out)
           peeledHeaders += 1
         }
