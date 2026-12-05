@@ -67,7 +67,12 @@ export async function stopRunningTurn(ctx, sessionId, { timeoutMs = 15000, pollM
  */
 export async function refreshAfterRewrite(ctx, sessionId, home) {
   const state = sessionRuntimeState(ctx, sessionId)
-  if (state === 'open') {
+  /* 2026-12-05 用户实锤「瘦身不及时生效」最后一块拼图：**冷会话写盘也必须重挂**。
+     旧逻辑只对 open 重挂——但 sessions.get()===undefined ≠ 宿主没有该会话的旧状态：
+     agent/持久化层可能仍持有旧内存（UI 显示的注入/工具更新就是它，92552af4 实锤）。
+     detach 幂等（没挂载就空操作），attach 从磁盘加载（dsh-sync 落地补挂同款）——
+     对「宿主不认识」的会话同样安全；running 已被上游 stop-first/skip 拦住。 */
+  if (state !== 'running') {
     try {
       await ctx.inject(['workspaceRegistry'], async (svcs) => {
         const reg = svcs?.workspaceRegistry
