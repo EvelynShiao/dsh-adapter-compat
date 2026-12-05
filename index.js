@@ -101,7 +101,7 @@ import { guardSessionFile, probeProtectedHead } from './head-guard.js'
 import { installWireTap, recordWireRequest, healBlankToolResults } from './wire-tap.js'
 import { healDeadAttachments } from './attachments.js'
 import { slimSession } from './slim.js'
-import { sessionRuntimeState, refreshAfterRewrite } from './live-surgery.js'
+import { sessionRuntimeState, stopRunningTurn, refreshAfterRewrite, applyInPlaceSlim } from './live-surgery.js'
 import { repairEvents, scanFile, describeGap, healStructure, healToolOrphans, scanToolOrphans } from './repair.js'
 import { installOrderRoute, orderSnapshot } from './order.js'
 import { uiOrderPlan, orderUngrouped, orderByRecency, reconcileManualOrder, sectionMembers, fileMtimeOf, readManualOrderView } from './ui-order.js'
@@ -2663,19 +2663,15 @@ export async function slimSessionFile(ctx, sessionId, options = {}) {
   const located = listSessionFiles(home).find((x) => x.id === sessionId)
   if (!located) throw Object.assign(new Error('session file not found'), { code: 'NOT_FOUND' })
   const state = sessionRuntimeState(ctx, sessionId)
-  /* 2026-12-05 终局语义：瘦身**只写宿主完全不持有的会话**（cold）。open/running 一律
-     拒绝——直接改文件与宿主内存竞争已被两次事故实锤（73d1e659 注入残留、92552af4
-     seq 断层 corrupt）。活体瘦身待 SK physicallyExciseLive 式原地手术移植后再开。 */
-  if (state !== 'cold') {
-    if (auto) throw Object.assign(new Error('session is not cold; skipped by auto-slim'), { code: 'SESSION_BUSY' })
-    throw Object.assign(
-      new Error(
-        state === 'running'
-          ? '该会话正在生成中；请先停止回复或切换走，再瘦身'
-          : '该会话仍被宿主占用（打开过/有写句柄残留）；请切换到其他会话或重启 DSH 后再瘦身'
-      ),
-      { code: state === 'running' ? 'SESSION_BUSY' : 'SESSION_HELD' }
-    )
+  /* 运行态语义（2026-12-05 终版）：
+     - running：手动瘦身先 stop-first（停轮是点击的一部分；delete-turn 同款），自动瘦身跳过
+     - open（宿主持有该会话）：走**原地手术**（applyInPlaceSlim 六步：换内存 log + 修 cursor +
+       清投影 cells + 重置 lastTurn），做完即时生效、不制造 seq 断层
+     - cold：直接改文件（宿主本来就没持有）
+     手术任一前置拿不到 → 回退到「拒绝瘦身」，绝不硬来。 */
+  if (state === 'running') {
+    if (auto) throw Object.assign(new Error('session is generating; skipped by auto-slim'), { code: 'SESSION_BUSY' })
+    await stopRunningTurn(ctx, sessionId)
   }
   const r = slimSession(located.file, { keepTurns: options.keepTurns })
   if (!r.ok) {
@@ -2687,7 +2683,29 @@ export async function slimSessionFile(ctx, sessionId, options = {}) {
   const backupDir = home + '/' + TRUE_DELETE_BACKUP_DIR + '-slim'
   let backupPath = null
   try { mkdirSync(backupDir, { recursive: true }); backupPath = backupDir + '/' + sessionId + '.jsonl.zstd'; copyFileSync(located.file, backupPath); result.backup = true } catch { result.backup = false }
-  // 写 + 读回复核（归一化问题种类不新增才放行——与 slimSession 同语义；不过就回滚）
+
+  /* open（宿主持有）：走原地手术——它会写盘 + 换内存 + 修 cursor，做完即时生效。
+     cold：直接写盘（宿主没持有，写完清投影即可）。 */
+  if (state === 'open') {
+    const surgery = await applyInPlaceSlim(ctx, sessionId, located.file, r, {
+      writeSession, readSession, home,
+    })
+    if (!surgery.ok) {
+      /* 手术前置不成立 → 回滚到备份，明确拒绝（绝不硬来） */
+      try { if (backupPath) copyFileSync(backupPath, located.file) } catch { /* 尽力回滚 */ }
+      appendCompatLog(`slim surgery FAILED ${sessionId.slice(0, 18)}: ${surgery.reason}`)
+      throw Object.assign(new Error('该会话仍在宿主内存中，原地手术前置不成立（' + surgery.reason + '）；请重启 DSH 后再瘦身'), { code: 'SESSION_HELD' })
+    }
+    result.mode = 'in-place'
+    result.projectionsReset = surgery.projectionsReset
+    result.lastTurn = surgery.lastTurn
+    try { result.bytes = statSync(located.file).size } catch { /* ignore */ }
+    try { const sessions = ctx?.get?.('sessions'); if (typeof sessions?.refresh === 'function') await sessions.refresh() } catch { /* ignore */ }
+    appendCompatLog(`slim(in-place) ${sessionId.slice(0, 18)}: ${r.before} -> ${r.after} (saved ${r.saved}, removed ${r.removed?.length ?? 0}, projectionsReset=${surgery.projectionsReset})`)
+    return result
+  }
+
+  // cold：写 + 读回复核（归一化问题种类不新增才放行；不过就回滚）
   writeSession(located.file, r.header, r.slimmed)
   const back = readSession(located.file)
   const v2 = verifySessionEvents(back.header, back.events)
@@ -2698,10 +2716,10 @@ export async function slimSessionFile(ctx, sessionId, options = {}) {
     try { if (backupPath) copyFileSync(backupPath, located.file) } catch { /* 尽力回滚 */ }
     throw Object.assign(new Error('post-write verify failed; rolled back: ' + newProblems[0]), { code: 'VERIFY_FAILED' })
   }
-  // 活体（open）时 detach+attach 让宿主内存从新文件重载；冷会话只清投影缓存。都顺带刷列表。
+  // 冷会话：清投影缓存 + 刷列表（不重挂——重挂会在旧写句柄仍在时造 seq 断层）
   await refreshAfterRewrite(ctx, sessionId, home)
   try { result.bytes = statSync(located.file).size } catch { /* ignore */ }
-  appendCompatLog(`slim ${sessionId.slice(0, 18)}: ${r.before} -> ${r.after} (saved ${r.saved}, removed ${r.removed?.length ?? 0}, state ${state})`)
+  appendCompatLog(`slim(cold) ${sessionId.slice(0, 18)}: ${r.before} -> ${r.after} (saved ${r.saved}, removed ${r.removed?.length ?? 0})`)
   return result
 }
 
