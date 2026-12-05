@@ -333,6 +333,9 @@ window.__ModuleLoader__.load({
     const NS = 'adapter-compat'
     const inject = ['slots', 'locale', 'modelDirectories', 'sessions']
     const LIST_ROUTE = '/dsh-adapter-compat/slim-list'
+    /* 面板排序偏好（浏览器级）：默认「跟随侧栏」= 后端已按宿主 tree.ts 算好的顺序。 */
+    const LIST_SORT_KEY = 'dsh-adapter-compat.list.sort'
+    const LIST_SORT_MODES = ['ui', 'timeDesc', 'timeAsc', 'sizeDesc', 'sizeAsc']
     const MOVE_ROUTE = '/dsh-adapter-compat/move-session'
     /* 侧栏排序（2026-10-11）：顺序真源在宿主 workspace.json，三条路由都只读写宿主 registry。 */
     const ORDER_READ = '/dsh-adapter-compat/order'
@@ -577,9 +580,7 @@ window.__ModuleLoader__.load({
       unknownReason: '未知原因',
       unknown: '未知',
       stateExpand: '展开',
-      stateCollapse: '折叠',
-      /* 两段式折叠（2026-12-02）：第二段「详细配置」行的标题 */
-      configRow: '详细配置',
+      stateCollapse: '收起',
       runBtn: '执行',
       loadingPrefs: '读取设置…',
       on: '开启',
@@ -605,6 +606,19 @@ window.__ModuleLoader__.load({
       unitSec: '秒',
       unitSecOnce: '秒（0 = 只在启动跑一次）',
       ungrouped: '(未分组)',
+      sortLabel: '排序',
+      sortFollowUi: '跟随侧栏',
+      sortFollowUiHint: '与侧栏一致（{mode}）',
+      sortModeManual: '手动顺序',
+      sortModeUpdated: '按更新时间',
+      sortTimeDesc: '时间 · 新→旧',
+      sortTimeAsc: '时间 · 旧→新',
+      sortSizeDesc: '体积 · 大→小',
+      sortSizeAsc: '体积 · 小→大',
+      showArchived: '显示已归档',
+      markPinned: '钉住',
+      markArchived: '归档',
+      groupOrderHint: '组内顺序与侧栏一致；换排序只影响本面板，不动侧栏',
     }
 
     /* EN 字典：与 ZH 逐键对齐；触发词示例（中文名标注、KB/NL 句式）按功能语义保留中文原文。 */
@@ -832,7 +846,6 @@ window.__ModuleLoader__.load({
       unknown: 'unknown',
       stateExpand: 'Expand',
       stateCollapse: 'Collapse',
-      configRow: 'Configuration',
       runBtn: 'Run',
       loadingPrefs: 'Loading settings…',
       on: 'On',
@@ -858,6 +871,19 @@ window.__ModuleLoader__.load({
       unitSec: 's',
       unitSecOnce: 's (0 = only around startup)',
       ungrouped: '(ungrouped)',
+      sortLabel: 'Sort',
+      sortFollowUi: 'Follow sidebar',
+      sortFollowUiHint: 'Same as sidebar ({mode})',
+      sortModeManual: 'manual order',
+      sortModeUpdated: 'by updated time',
+      sortTimeDesc: 'Time · newest first',
+      sortTimeAsc: 'Time · oldest first',
+      sortSizeDesc: 'Size · largest first',
+      sortSizeAsc: 'Size · smallest first',
+      showArchived: 'Show archived',
+      markPinned: 'pinned',
+      markArchived: 'archived',
+      groupOrderHint: 'Order matches the sidebar; changing it here only affects this panel',
     }
 
     let t = (key, vars) => {
@@ -868,16 +894,14 @@ window.__ModuleLoader__.load({
 
     const style = `
       .ac-settings { display: flex; flex-direction: column; width: 100%; max-width: 760px; gap: 10px; }
-      /* 折叠行（2026-11-24 仿 session-kit SessionKitFoldRow）：轻量分隔线行，不再是重卡片。
-         2026-12-02 两段式：详请下再挂一根「详细配置」行（同款分隔线行、标题字号略小）。 */
-      .ac-fold { display: flex; flex-direction: column; gap: 8px; }
+      /* 折叠行（2026-11-24 仿 session-kit SessionKitFoldRow；2026-12-02 用户驳回自创「详细配置」行，
+         改为参考行同款交互：展开后右侧按钮变「打开」+「收起」，配置块在该行下方）：轻量分隔线行。 */
+      .ac-fold { display: flex; flex-direction: column; }
       .ac-fold-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 0; border-bottom: 0.5px solid var(--dsh-color-border, rgba(128,128,128,0.28)); flex-wrap: wrap; }
-      .ac-fold-row-nested { padding: 10px 0; }
       .ac-fold-text { min-width: 0; flex: 1 1 auto; }
       .ac-fold-title { font-size: 14px; line-height: 20px; color: var(--dsw-alias-label-primary); }
-      .ac-fold-subtitle { font-size: 13px; color: var(--dsw-alias-label-secondary); }
       .ac-fold-hint { display: block; margin-top: 4px; font-size: 12px; line-height: 1.45; color: var(--dsw-alias-label-secondary); opacity: 0.72; }
-      .ac-fold-body { display: flex; flex-direction: column; gap: 10px; padding-top: 4px; }
+      .ac-fold-body { display: flex; flex-direction: column; gap: 10px; padding: 10px 0 14px; }
       /* 分区页首说明行（会话日志修复去大折叠后，desc 以页内说明形式常驻）。 */
       .ac-intro { font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-secondary); padding: 2px 0 6px; }
       .ac-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; background: var(--dsw-alias-bg-base); }
@@ -937,7 +961,29 @@ window.__ModuleLoader__.load({
       .ac-order-over-before { box-shadow: inset 0 2px 0 0 var(--dsw-alias-state-business-primary); }
       .ac-order-over-after { box-shadow: inset 0 -2px 0 0 var(--dsw-alias-state-business-primary); }
       .ac-order-legend { font-size: 11px; color: var(--dsw-alias-label-secondary); }
+      .ac-list-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+      .ac-list-controls .ac-select { max-width: 220px; }
+      .ac-list-check { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+      .ac-tag { margin-left: 6px; padding: 0 5px; border-radius: 4px; font-size: 10px; line-height: 16px;
+        border: 1px solid var(--dsw-alias-state-business-primary); color: var(--dsw-alias-state-business-primary); }
+      .ac-tag-archived { border-color: var(--dsw-alias-label-secondary); color: var(--dsw-alias-label-secondary); }
     `
+
+    /** ac-* 样式表注入（2026-12-02 修根因）：此前唯一注入点在已退役、从未渲染的
+     *  MoveSessionSection 的 useEffect 里 ⇒ 整张 ac-* 样式表从未进页面 —— 折叠行没有
+     *  分隔线、按钮不靠右、排版不居中，全是裸 HTML 默认样式。现在 apply() 装载时注入
+     *  一次 + Fold 渲染时兜底（幂等，重复调用只挂一个节点）。 */
+    let stylesInjected = false
+    function ensureStyles() {
+      if (stylesInjected || typeof document === 'undefined') return
+      try {
+        stylesInjected = true
+        const el = document.createElement('style')
+        el.dataset.plugin = NS
+        el.textContent = style
+        document.head.appendChild(el)
+      } catch { stylesInjected = false }
+    }
 
     const titleOf = (session) => {
       const t = session?.title
@@ -950,24 +996,64 @@ window.__ModuleLoader__.load({
       return t('errOther') + '：' + message
     }
 
+    /** 面板排序偏好（默认跟随侧栏）。 */
+    function readListSort() {
+      try {
+        const raw = localStorage.getItem(LIST_SORT_KEY)
+        if (typeof raw === 'string' && LIST_SORT_MODES.includes(raw)) return raw
+      } catch { /* ignore */ }
+      return 'ui'
+    }
+    function writeListSort(mode) {
+      try { localStorage.setItem(LIST_SORT_KEY, mode) } catch { /* ignore */ }
+    }
+    /** 组内排序：'ui' 原样返回（后端已按宿主 tree.ts 排好），其余按所选键重排、同键按 id 稳定。 */
+    function sortSessionsOf(list, mode) {
+      const arr = Array.isArray(list) ? [...list] : []
+      if (mode === 'ui') return arr
+      const tie = (a, b) => (a.id < b.id ? -1 : 1)
+      switch (mode) {
+        case 'timeDesc': return arr.sort((a, b) => ((Number(b?.updatedAt) || 0) - (Number(a?.updatedAt) || 0)) || tie(a, b))
+        case 'timeAsc': return arr.sort((a, b) => ((Number(a?.updatedAt) || 0) - (Number(b?.updatedAt) || 0)) || tie(a, b))
+        case 'sizeDesc': return arr.sort((a, b) => ((Number(b?.sizeBytes) || 0) - (Number(a?.sizeBytes) || 0)) || tie(a, b))
+        case 'sizeAsc': return arr.sort((a, b) => ((Number(a?.sizeBytes) || 0) - (Number(b?.sizeBytes) || 0)) || tie(a, b))
+        default: return arr
+      }
+    }
+    const formatMB = (bytes) => (Math.max(0, Number(bytes) || 0) / 1048576).toFixed(2) + ' MB'
+
+    /* 本机 UI 当前选的排序模式（宿主默认 updated）。面板「跟随侧栏」按它向后端要顺序，
+       这样每台设备看到的都是自己侧栏的排法，不会因为另一台设备切了模式被改掉。 */
+    const readViewOrderBy = () => {
+      try {
+        const st = JSON.parse(localStorage.getItem(VIEW_KEY) || 'null')
+        return st && st.orderBy === 'manual' ? 'manual' : 'updated'
+      } catch { return 'updated' }
+    }
+    const listUrl = (showArchived) => `${LIST_ROUTE}?mode=${readViewOrderBy()}${showArchived ? '&archived=1' : ''}`
+
     function MoveDialog({ onClose }) {
       const [groups, setGroups] = useState(null)
       const [error, setError] = useState('')
       const [target, setTarget] = useState('')
       const [busyId, setBusyId] = useState('')
       const [notice, setNotice] = useState(null)
+      const [meta, setMeta] = useState(null)
+      const [sortMode, setSortMode] = useState(readListSort)
+      const [showArchived, setShowArchived] = useState(false)
       const load = useCallback(async () => {
         setError('')
         setGroups(null)
         try {
-          const res = await fetch(LIST_ROUTE)
+          const res = await fetch(listUrl(showArchived))
           const out = await res.json().catch(() => ({}))
           if (!res.ok || out?.ok !== true) throw new Error(String(out?.error ?? ('HTTP ' + res.status)))
           setGroups(Array.isArray(out.value) ? out.value : [])
+          setMeta(out.meta ?? null)
         } catch (e) {
           setError(String(e?.message ?? e))
         }
-      }, [])
+      }, [showArchived])
       useEffect(() => { void load() }, [load])
       const move = async (sessionId) => {
         if (!target) return
@@ -1007,6 +1093,28 @@ window.__ModuleLoader__.load({
               },
               h('option', { value: '' }, t('targetPlaceholder')),
               workspaceTitles.map((name) => h('option', { key: name, value: name }, name === '(未分组)' ? t('ungrouped') : name)))),
+            /* 排序控制：默认「跟随侧栏」= 后端按宿主 tree.ts 算出的顺序；换键只影响本面板。 */
+            h('div', { className: 'ac-list-controls' },
+              h('label', { className: 'ac-session-hint', htmlFor: 'ac-list-sort' }, t('sortLabel')),
+              h('select', {
+                id: 'ac-list-sort',
+                className: 'ac-select',
+                value: sortMode,
+                onChange: (e) => { const next = e.currentTarget.value; setSortMode(next); writeListSort(next) },
+              },
+                h('option', { value: 'ui' }, t('sortFollowUi') + (meta ? '（' + t('sortFollowUiHint').replace('{mode}', meta.orderBy === 'manual' ? t('sortModeManual') : t('sortModeUpdated')) + '）' : '')),
+                h('option', { value: 'timeDesc' }, t('sortTimeDesc')),
+                h('option', { value: 'timeAsc' }, t('sortTimeAsc')),
+                h('option', { value: 'sizeDesc' }, t('sortSizeDesc')),
+                h('option', { value: 'sizeAsc' }, t('sortSizeAsc'))),
+              h('label', { className: 'ac-list-check' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: showArchived,
+                  onChange: (e) => setShowArchived(e.currentTarget.checked),
+                }),
+                t('showArchived')),
+              h('span', { className: 'ac-order-legend' }, t('groupOrderHint'))),
             notice ? h('div', { className: 'ac-notice ' + (notice.ok ? 'ac-notice-ok' : 'ac-notice-err') }, notice.text) : null,
             groups === null && !error ? h('div', { className: 'ac-empty' }, t('loading')) : null,
             error ? h('div', { className: 'ac-notice ac-notice-err' },
@@ -1017,11 +1125,14 @@ window.__ModuleLoader__.load({
               h('div', { key: group.workspaceTitle },
                 h('div', { className: 'ac-group-title' },
                   (group.workspaceTitle === '(未分组)' ? t('ungrouped') : group.workspaceTitle) + ' · ' + t('sessionsIn').replace('{count}', String(group.sessions.length))),
-                group.sessions.map((session) =>
+                sortSessionsOf(group.sessions, sortMode).map((session) =>
                   h('div', { key: session.id, className: 'ac-session' },
                     h('div', { style: { minWidth: 0, flex: 1 } },
-                      h('div', { className: 'ac-session-name' }, titleOf(session)),
-                      h('div', { className: 'ac-session-hint' }, session.id)),
+                      h('div', { className: 'ac-session-name' },
+                        titleOf(session),
+                        session.pinned === true ? h('span', { className: 'ac-tag' }, t('markPinned')) : null,
+                        session.archived === true ? h('span', { className: 'ac-tag ac-tag-archived' }, t('markArchived')) : null),
+                      h('div', { className: 'ac-session-hint' }, session.id + ' · ' + formatMB(session.sizeBytes))),
                     h('button', {
                       className: 'ac-btn ac-btn-primary',
                       disabled: !target || busyId !== '',
@@ -1637,22 +1748,22 @@ window.__ModuleLoader__.load({
     const INVISIBLE = '/dsh-adapter-compat/invisible'
     const INVISIBLE_PURGE = '/dsh-adapter-compat/invisible/purge'
 
-    /** 折叠块：默认收起，点标题/按钮展开（2026-10-16 用户要求「默认折叠」）。
-     *  2026-11-24 复刻 session-kit 的 SessionKitFoldRow（「▸ 注入源开关」那套）：
-     *  标题左侧三角 + 描述仅展开时显示 + 右侧 outline「展开/折叠」按钮；
-     *  行样式从「卡片边框圆角」改为「细分隔线」的轻量行，与「会话与提示词」视觉一致。
-     *  2026-12-02 两段式（用户口径「点了展开→显示详请，还有个展开→再点→得到子项目配置」）：
-     *    第一段展开只显示「详请」（desc），不放任何配置；
-     *    详请下方一根「▸ 详细配置」行（按钮与参考行同款 primitives.Button outline、同位置），
-     *    点它的「展开」才渲染子项目配置（children）。第一段收起时第二段一并归位。
-     *  按钮形状对齐参考行：ac-btn 自绘按钮 → primitives.Button variant='outline'（session-kit
-     *  SessionKitFoldRow 同款），位置同为标题行右侧、垂直居中。 */
+    /** 折叠块 = session-kit SessionKitFoldRow 的逐像素复刻（2026-12-02 用户驳回自创「详细配置」行）：
+     *  收起：一行 = ▸ 标题（点标题同样能展开）+ 右侧 outline「展开」；细分隔线、标题与按钮垂直居中。
+     *  展开：标题变 ▾，描述（详请）显示在标题下方；右侧按钮变为 primary「打开」+ outline「收起」。
+     *  「打开」= 得到子项目配置：点它在该行下方展开/收起 children（参考行的「打开」开弹窗，
+     *  这里的配置是内联块，交互层级一致：展开→详请，打开→配置）。
+     *  「收起」= 整行收回一行（配置一并归位）。
+     *  ⚠️ 依赖 ac-* 样式表：必须由 ensureStyles() 注入 —— 此前唯一注入点挂在已退役、
+     *  从未渲染的 MoveSessionSection 的 useEffect 里 ⇒ 样式表从未进页面 ⇒ 行没有分隔线、
+     *  按钮不靠右、排版不居中（裸 HTML 默认样式）。这就是「展开位置不对」的根因。 */
     function Fold({ title, desc, children, defaultOpen = false }) {
       const [open, setOpen] = useState(defaultOpen)
       const [configOpen, setConfigOpen] = useState(false)
       const toggleOpen = () => {
         if (open) { setOpen(false); setConfigOpen(false) } else setOpen(true)
       }
+      ensureStyles()
       return h('div', { className: 'ac-fold' },
         h('div', { className: 'ac-fold-row' },
           h('div', { className: 'ac-fold-text' },
@@ -1660,18 +1771,10 @@ window.__ModuleLoader__.load({
               `${open ? '▾' : '▸'} ${title}`),
             open && desc ? h('small', { className: 'ac-fold-hint' }, desc) : null),
           h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
+            open ? h(primitives.Button, { variant: 'primary', onClick: () => setConfigOpen((v) => !v) }, t('open')) : null,
             h(primitives.Button, { variant: 'outline', onClick: toggleOpen },
               open ? t('stateCollapse') : t('stateExpand')))),
-        open ? h('div', { className: 'ac-fold-body' },
-          /* 第二段：详细配置行（只有点它才出现子项目配置）。 */
-          h('div', { className: 'ac-fold-row ac-fold-row-nested' },
-            h('div', { className: 'ac-fold-text' },
-              h('div', { className: 'ac-fold-title ac-fold-subtitle', style: { cursor: 'pointer' }, onClick: () => setConfigOpen((v) => !v) },
-                `${configOpen ? '▾' : '▸'} ${t('configRow')}`)),
-            h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
-              h(primitives.Button, { variant: 'outline', onClick: () => setConfigOpen((v) => !v) },
-                configOpen ? t('stateCollapse') : t('stateExpand')))),
-          configOpen ? h('div', { className: 'ac-fold-body' }, children) : null) : null)
+        open && configOpen ? h('div', { className: 'ac-fold-body' }, children) : null)
     }
 
     /** 不可见会话子块 —— 嵌在「会话日志修复」分区里（2026-10-16 用户要求：紧致点，别单开顶级分区）。
@@ -2268,6 +2371,7 @@ window.__ModuleLoader__.load({
 
     function apply(ctx) {
       const applyCtx = ctx
+      ensureStyles()
       /* 2026-11-12 i18n：注册宿主 locale（zh/en），语言切换由宿主重渲染生效；locale 服务缺席时回落中文。 */
       try {
         ctx.effect(() => ctx.locale && ctx.locale.register && ctx.locale.register(NS, { zh: ZH, en: EN }), `${NS}: dictionaries`)
@@ -2437,7 +2541,7 @@ window.__ModuleLoader__.load({
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            marker: 'adapter-client-9999.9.10-fold2stage',
+            marker: 'adapter-client-9999.9.11-foldref',
             nested: nestedExitActive,
             fallback: typeof standaloneExitDispose === 'function',
             skExtraEntries,

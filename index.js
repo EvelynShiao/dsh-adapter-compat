@@ -104,6 +104,7 @@ import { slimSession } from './slim.js'
 import { sessionRuntimeState, stopRunningTurn, refreshAfterRewrite } from './live-surgery.js'
 import { repairEvents, scanFile, describeGap, healStructure, healToolOrphans, scanToolOrphans } from './repair.js'
 import { installOrderRoute, orderSnapshot } from './order.js'
+import { uiOrderPlan, orderUngrouped, orderByRecency, reconcileManualOrder, sectionMembers, fileMtimeOf, readManualOrderView } from './ui-order.js'
 import {
   installEgressNormalizer as installEgressNormalizerImpl,
   stripLeadingThinking as stripLeadingThinkingPure,
@@ -2694,9 +2695,33 @@ export async function slimSessionFile(ctx, sessionId, options = {}) {
   return result
 }
 
-/** 列出会话供瘦身面板挑选：照桌面 UI 的结构与顺序分组（工作区→会话），带标题与体积。
- *  顺序取 workspace.json 的 global.workspaceIds（工作区）与 sessionIds（会话），与侧边栏一致。 */
-export function slimListSessions(home = dshHomeDir(), ctx = null) {
+/** 子代理会话判定（按 mtime 缓存）：头帧 origin==='subagent' 或 delegationDepth>0。
+ *  仅在「未分组兜底」这种少量候选上调用——解头帧要读文件，不能全量扫。 */
+const SUBAGENT_FLAG_CACHE = new Map()
+function isSubagentSessionFile(id, file) {
+  let mtime = 0
+  try { mtime = statSync(file).mtimeMs } catch { /* ignore */ }
+  const hit = SUBAGENT_FLAG_CACHE.get(id)
+  if (hit && hit.mtime === mtime) return hit.subagent
+  let subagent = false
+  try {
+    const header = readSessionHeader(file)
+    subagent = header?.origin === 'subagent' || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
+  } catch { /* 读不了就当正常会话：宁可多列也不误吞 */ }
+  SUBAGENT_FLAG_CACHE.set(id, { mtime, subagent })
+  return subagent
+}
+
+/** 列出会话供管理面板挑选：**按宿主侧栏此刻的顺序**分组（工作区→会话），带标题、体积、
+ *  更新时间与钉住/归档标记。
+ *  顺序不再用 workspace.json 的 sessionIds（那是落盘投影，和侧栏实际排序不是一回事），
+ *  而是由 ui-order.js 照抄 @deepseek-ai/dsh-client-ui-workspace 的 tree.ts 现算：
+ *  manual/updated 两种模式、钉住前置、归档可见性、未分组殿后。
+ *  @param {string} [home] - $DSH_HOME。
+ *  @param {object} [ctx] - cordis 上下文（有则读 registry/sessions 投影）。
+ *  @param {{includeArchived?:boolean}} [options] - includeArchived:true = 归档行按 UI 的
+ *    'show' 语义混入原位（面板要能看见才能管理）。 */
+export function slimListSessions(home = dshHomeDir(), ctx = null, options = {}) {
   // id -> {file, sizeBytes}
   const fileById = new Map()
   for (const entry of listSessionFiles(home)) {
@@ -2714,66 +2739,88 @@ export function slimListSessions(home = dshHomeDir(), ctx = null) {
       return null
     } catch { return null }
   }
-  /* 顺序真源（2026-12-04 用户令「跟着我 UI 里的顺序排，不要按体积」）：
-     宿主 workspaceRegistry.list() 的 sessionIds 顺序与侧栏显示同源（order.js 也用它）。
-     旧实现读 workspace.json 的 tables/global.workspaceIds —— 那是落盘投影，顺序可能
-     落后于 registry（拖动过 / 新会话 unshift 过），面板看起来就和侧栏不一致。
-     拿不到 registry 才退回 workspace.json。 */
-  try {
-    if (ctx) {
-      const snap = orderSnapshot(ctx)
-      if (Array.isArray(snap?.workspaces) && snap.workspaces.length > 0) {
-        const out = []
-        const seen = new Set()
-        for (const w of snap.workspaces) {
-          const sessions = []
-          for (const sid of Array.isArray(w.sessionIds) ? w.sessionIds : []) {
-            const f = fileById.get(sid)
-            if (!f) continue
-            seen.add(sid)
-            // 标题：projcache 优先；没有投影时退用 registry 的 displayTitle
-            const fromReg = w.sessions?.find?.((x) => x?.id === sid)?.title
-            const title = readTitle(sid) ?? (typeof fromReg === 'string' && fromReg.trim() !== '' ? fromReg : null)
-            sessions.push({ id: sid, title, sizeBytes: f.sizeBytes })
-          }
-          if (sessions.length) out.push({ workspaceTitle: w.title ?? '(未命名)', workspacePath: w.path ?? '', sessions })
-        }
-        const orphans = []
-        for (const [sid, f] of fileById) if (!seen.has(sid)) orphans.push({ id: sid, title: readTitle(sid), sizeBytes: f.sizeBytes })
-        if (orphans.length) out.push({ workspaceTitle: '(未分组)', workspacePath: '', sessions: orphans })
-        return out
-      }
+  /* 顺序：交给 ui-order.js（照抄宿主侧栏 tree.ts 的算法）。面板要的是「和 UI 一模一样」，
+     不是「大致按工作区分组」——钉住前置、手动顺序、归档可见性、未分组殿后全部按宿主规则。
+     旧实现读 registry 的 sessionIds 就返回：那是落盘顺序，和侧栏实际排法（updated/manual
+     两模式 + 钉住前置 + 归档隐藏）不是一回事，实测 7 个组里 69 处错位。 */
+  const includeArchived = options?.includeArchived === true
+  /* mtimeOf 交给 ui-order 做「最后活动时间」的第三级兜底（宿主 ctx.sessions 是 live 表，
+     平时一条都取不到，只靠它 updated 模式会退化成按 id 排）。 */
+  const plan = uiOrderPlan(home, ctx, {
+    includeArchived,
+    orderBy: options?.orderBy,
+    mtimeOf: (id) => fileMtimeOf(fileById.get(id)?.file),
+  })
+  const nodeOf = (id) => {
+    const f = fileById.get(id)
+    if (!f) return null
+    return {
+      id,
+      title: readTitle(id),
+      sizeBytes: f.sizeBytes,
+      updatedAt: plan.updatedAtOf(id),
+      pinned: plan.pinned.has(id),
+      archived: plan.archived.has(id),
     }
-  } catch { /* registry 不可用 → 走下面的 workspace.json 退路 */ }
-  let doc = null
-  try { doc = JSON.parse(readFileSync(home + '/storages/workspace.json', 'utf8')) } catch { /* ignore */ }
-  const table = doc?.tables?.workspaces
-  const wsIds = Array.isArray(doc?.global?.workspaceIds) ? doc.global.workspaceIds : []
+  }
   const groups = []
   const seenIds = new Set()
-  const pushWs = (id) => {
-    const w = table?.[id]
-    if (!w || typeof w !== 'object') return
+  for (const group of plan.groups) {
     const sessions = []
-    for (const sid of (Array.isArray(w.sessionIds) ? w.sessionIds : [])) {
-      const f = fileById.get(sid)
-      if (!f) continue
-      seenIds.add(sid)
-      sessions.push({ id: sid, title: readTitle(sid), sizeBytes: f.sizeBytes })
+    for (const id of group.ids) {
+      const node = nodeOf(id)
+      if (node === null) continue
+      seenIds.add(id)
+      sessions.push(node)
     }
-    if (sessions.length) groups.push({ workspaceTitle: w.title ?? '(未命名)', workspacePath: w.path ?? '', sessions })
+    /* 空组也保留：宿主侧栏默认视图同样保留没有可见会话的工作区（只有 archivedFilter='only'
+       才丢），面板跟着一致——否则「电脑专用」这类只剩空白会话的组会凭空消失，看着像丢了东西。 */
+    groups.push({
+      workspaceId: group.workspaceId,
+      workspaceTitle: group.title || '(未命名)',
+      workspacePath: group.path,
+      orderBy: plan.orderBy,
+      sessions,
+    })
   }
-  for (const id of wsIds) pushWs(id)
-  // 表里有、但不在 workspaceIds 的悬空工作区也带上
-  for (const id of Object.keys(table ?? {})) if (!wsIds.includes(id)) pushWs(id)
-  // 完全没被 workspace.json 覆盖的孤儿会话兜底（避免漏）
-  const orphans = []
+  /* 未分组：盘上有文件、但不属于任何工作区（含 sessionIds 被宿主过滤掉的孤儿）。
+     顺序与宿主一致——manual 模式读 manual-order.json 的 '' 键，否则按 updatedAt 倒序。
+     过滤条件也照宿主 sessionVisible：子代理会话永远不出现；归档按当前可见性设置。 */
+  const strayIds = []
   for (const [sid, f] of fileById) {
     if (seenIds.has(sid)) continue
-    orphans.push({ id: sid, title: readTitle(sid), sizeBytes: f.sizeBytes })
+    if (!plan.visible(sid)) continue
+    /* 子代理会话（头帧 origin=subagent / delegationDepth>0）侧栏永不显示，面板同样不列。
+       逐个解头帧有成本，所以只对「未分组兜底」这几个候选做，并缓存。 */
+    if (isSubagentSessionFile(sid, f.file)) continue
+    strayIds.push(sid)
   }
-  if (orphans.length) groups.push({ workspaceTitle: '(未分组)', workspacePath: '', sessions: orphans })
+  const orderedStray = orderUngrouped(strayIds, plan, home)
+  const orphans = orderedStray.map((id) => nodeOf(id)).filter((node) => node !== null)
+  if (orphans.length) {
+    groups.push({
+      workspaceId: '',
+      workspaceTitle: '(未分组)',
+      workspacePath: '',
+      orderBy: plan.orderBy,
+      sessions: orphans,
+    })
+  }
   return groups
+}
+
+/** 与 slim-list 同源的元信息：面板据此显示「当前跟随 UI 的哪种排序」。 */
+export function slimListMeta(home = dshHomeDir(), ctx = null, options = {}) {
+  const includeArchived = options?.includeArchived === true
+  const plan = uiOrderPlan(home, ctx, { includeArchived, orderBy: options?.orderBy })
+  return {
+    orderBy: plan.orderBy,
+    archivedFilter: plan.archivedFilter,
+    pinnedCount: plan.pinned.size,
+    archivedCount: plan.archived.size,
+    manualSavedAt: plan.manualSavedAt,
+    source: plan.source,
+  }
 }
 
 /** 注册瘦身路由（POST JSON {sessionId, write}）+ 瘦身列表路由（GET）。 */
@@ -2820,7 +2867,17 @@ export function installSlimRoute(ctx, config = {}) {
             try { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-transform' }); res.end(JSON.stringify(obj)) } catch { /* ignore */ }
           }
           if (req.method !== 'GET') return reply(405, { ok: false, error: 'method-not-allowed' })
-          try { return reply(200, { ok: true, value: slimListSessions(dshHomeDir(), ctx) }) }
+          try {
+            /* ?archived=1 → 归档会话按 UI 的 'show' 语义混入原位（面板要管理它们）。
+               ?mode=manual|updated → 问的那台设备自己 UI 上选的排序模式（客户端从
+               localStorage 读来），不传才用落盘文件的模式。 */
+            const query = String(req.url ?? '')
+            const includeArchived = /[?&]archived=1\b/.test(query)
+            const modeHit = query.match(/[?&]mode=(manual|updated)\b/)
+            const orderBy = modeHit ? modeHit[1] : undefined
+            const value = slimListSessions(dshHomeDir(), ctx, { includeArchived, orderBy })
+            return reply(200, { ok: true, value, meta: slimListMeta(dshHomeDir(), ctx, { includeArchived, orderBy }) })
+          }
           catch (e) { return reply(500, { ok: false, error: String(e?.message ?? e) }) }
         },
       })

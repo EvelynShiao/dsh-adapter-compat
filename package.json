@@ -25,6 +25,7 @@
     "wire-tap.js",
     "attachments.js",
     "order.js",
+    "ui-order.js",
     "egress.js"
   ],
   "keywords": [
