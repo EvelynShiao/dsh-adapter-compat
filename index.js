@@ -2688,7 +2688,7 @@ export async function slimSessionFile(ctx, sessionId, options = {}) {
      cold：直接写盘（宿主没持有，写完清投影即可）。 */
   if (state === 'open') {
     const surgery = await applyInPlaceSlim(ctx, sessionId, located.file, r, {
-      writeSession, readSession, home,
+      writeSession, readSession, home, backupPath,
     })
     if (!surgery.ok) {
       /* 手术前置不成立 → 回滚到备份，明确拒绝（绝不硬来） */

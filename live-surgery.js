@@ -10,7 +10,7 @@
  *   running agent 正在生成 → 手动操作先 stop-first（sessionController.cancel +
  *           轮询等停，学 delete-turn）；自动任务直接跳过
  */
-import { rmSync, readdirSync, readFileSync, existsSync } from 'node:fs'
+import { rmSync, readdirSync, readFileSync, existsSync, copyFileSync } from 'node:fs'
 import { zstdDecompressSync } from 'node:zlib'
 
 /** 运行态：'cold' | 'open' | 'running'；判定不了按 running（保守拒写）。
@@ -122,13 +122,127 @@ function rmProjcache(home, sessionId) {
  *   ⑥.5 自证：内存长度 == 磁盘行数、seq 连续、surfaceManager 绑的是 live.log
  * 任何一步拿不到 → 返回 ok:false，调用方回退到「拒绝瘦身」，绝不硬来。
  * ══════════════════════════════════════════════════════════════════════════ */
-export async function applyInPlaceSlim(ctx, sessionId, file, r, deps = {}) {
-  const writeSession = deps.writeSession
-  const readSession = deps.readSession
-  const home = deps.home
-  if (typeof writeSession !== 'function' || typeof readSession !== 'function') {
-    return { ok: false, reason: 'missing-deps' }
+/**
+ * 尽力拿到宿主的 Session 构造器。三条路依次试（都失败才放弃）：
+ *  ① 静态/动态 import：宿主加载器给声明了 peerDependencies 的插件注入
+ *  ② createRequire(import.meta.url)：走 CJS 解析，可能命中 profile 的 node_modules
+ *  ③ createRequire(process.execPath)：按 Electron 主进程路径解析，通常能命中 app.asar 内依赖
+ */
+async function loadSessionCtor() {
+  const pick = (m) => (m && (m.Session ?? m.default?.Session)) ?? null
+  try { const c = pick(await import('@deepseek-ai/dsh-session')); if (c) return c } catch { /* 下一路 */ }
+  let createRequire
+  try { ({ createRequire } = await import('node:module')) } catch { return null }
+  for (const base of [import.meta.url, process.execPath]) {
+    try {
+      const req = createRequire(base)
+      const c = pick(req('@deepseek-ai/dsh-session'))
+      if (c) return c
+    } catch { /* 下一路 */ }
   }
+  return null
+}
+
+/* ── 路线 A：SK 六步（最保真，需要 Session 构造器） ───────────────────── */
+async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
+  const { writeSession, readSession, home } = deps
+  const sessions = ctx?.get?.('sessions')
+  const live = typeof sessions?.get === 'function' ? sessions.get(sessionId) : undefined
+  const agents = ctx?.get?.('agents')
+  const agent = typeof agents?.get === 'function' ? agents.get(sessionId) : undefined
+  const persistence = ctx?.get?.('sessionPersistence')
+  const handle = persistence?.tracker?.writers?.get?.(sessionId)
+  if (!live || !handle || !agent) return { ok: false, reason: 'no-live-handle' }
+
+  /* ① 落盘 + 读回 */
+  try { writeSession(file, r.header, r.slimmed) } catch (e) {
+    return { ok: false, reason: 'write: ' + String(e?.message ?? e).slice(0, 60) }
+  }
+  const back = readSession(file)
+  if (!back?.events?.every?.((ev, i) => ev.seq === i)) {
+    return { ok: false, reason: 'readback-seq-not-dense', fileWritten: true }
+  }
+
+  /* ② 宿主门禁重建实例 */
+  let rebuilt
+  try {
+    rebuilt = Session.fromRestore(sessionId, back.events, back.header, Number(handle.state?.inheritedEventCount ?? 0) || 0, 'detached', [])
+    /* fromRestore 尾部会补一个 detached 的 session/end-seed；原地编辑不开新生命周期，摘掉。 */
+    const tail = rebuilt.log.at(-1)
+    if (rebuilt.log.length === back.events.length + 1 && tail?.seq === back.events.length &&
+        tail.type === 'session/end-seed' && tail.surfaceOp === undefined &&
+        tail.data && Object.keys(tail.data).length === 0) {
+      rebuilt.log.pop()
+    }
+    if (rebuilt.log.length !== back.events.length) {
+      return { ok: false, reason: `rebuild-len(mem=${rebuilt.log.length},disk=${back.events.length})`, fileWritten: true }
+    }
+  } catch (e) {
+    return { ok: false, reason: 'rebuild: ' + String(e?.message ?? e).slice(0, 80), fileWritten: true }
+  }
+
+  /* ③ 换内存 */
+  try {
+    live.log.length = 0
+    for (const ev of rebuilt.log) live.log.push(ev)
+    live.eventsSnapshot = undefined
+    live.surfaceManager = rebuilt.surfaceManager
+    try { live.surfaceManager.log = live.log } catch { /* 自证兜底 */ }
+    live.firstLiveSeq = rebuilt.firstLiveSeq
+  } catch (e) {
+    return { ok: false, reason: 'swap: ' + String(e?.message ?? e).slice(0, 60), fileWritten: true }
+  }
+
+  /* ④ 作废投影 cells */
+  let projectionsReset = 0
+  try {
+    const registry = ctx.get?.('sessionProjections')
+    const regs = registry?.registrations?.values?.()
+    if (regs) {
+      for (const reg of regs) {
+        try { if (reg?.cells?.delete?.(live)) projectionsReset += 1 } catch { /* ignore */ }
+      }
+    }
+  } catch { /* 跳过 */ }
+
+  /* ⑤ 修写游标 */
+  try {
+    if (handle.state && typeof handle.state === 'object') {
+      handle.state.cursor = back.events.length
+      handle.observedLength = back.events.length
+    } else return { ok: false, reason: 'cursor-unavailable', fileWritten: true }
+  } catch { return { ok: false, reason: 'cursor-write-failed', fileWritten: true } }
+
+  /* ⑥ 修轮次计数 */
+  let lastTurn = null
+  try {
+    let maxTurn = 0
+    for (const ev of rebuilt.log) {
+      if (ev.type === 'turn/start' && Number.isSafeInteger(ev.data?.turn) && ev.data.turn > maxTurn) maxTurn = ev.data.turn
+    }
+    if (agent.phase?.kind === 'idle' || agent.phase?.kind === 'maintenance') {
+      lastTurn = { from: agent.phase.lastTurn, to: maxTurn }
+      agent.phase.lastTurn = maxTurn
+    }
+    try { if (typeof live.surface?.contentGeneration === 'number') agent.requestSurfaceGeneration = live.surface.contentGeneration } catch { /* ignore */ }
+  } catch { /* ignore */ }
+
+  /* ⑦ 自证 */
+  try {
+    const check = readSession(file)
+    if (!check.events.every((ev, i) => ev.seq === i)) throw new Error('disk-seq-not-dense')
+    if (live.log.length !== check.events.length) throw new Error(`mem-vs-disk(mem=${live.log.length},disk=${check.events.length})`)
+    if (live.surfaceManager?.log !== live.log) throw new Error('surfaceManager-unbound')
+  } catch (e) {
+    return { ok: false, reason: 'verify: ' + String(e?.message ?? e).slice(0, 70), fileWritten: true }
+  }
+  try { rmProjcache(home, sessionId) } catch { /* ignore */ }
+  return { ok: true, mode: 'in-place', path: 'session-six-step', projectionsReset, lastTurn, rowsAfter: back.events.length }
+}
+
+/* ── 路线 B：清 writer + 重挂（不需要 Session 类） ───────────────────── */
+async function surgeryByRemount(ctx, sessionId, file, r, deps) {
+  const { writeSession, readSession, home } = deps
   const sessions = ctx?.get?.('sessions')
   const live = typeof sessions?.get === 'function' ? sessions.get(sessionId) : undefined
   const agents = ctx?.get?.('agents')
@@ -136,39 +250,28 @@ export async function applyInPlaceSlim(ctx, sessionId, file, r, deps = {}) {
   const persistence = ctx?.get?.('sessionPersistence')
   const writers = persistence?.tracker?.writers
   const handle = typeof writers?.get === 'function' ? writers.get(sessionId) : undefined
-
-  /* 只处理「宿主确实持有」的会话；running 由调用方 stop-first 拦住。 */
   if (!live && !handle) return { ok: false, reason: 'not-held' }
-  if (agent?.status === 'running') return { ok: false, reason: 'agent-running' }
 
-  /* ① 落盘（调用方已备份） */
   try { writeSession(file, r.header, r.slimmed) } catch (e) {
     return { ok: false, reason: 'write: ' + String(e?.message ?? e).slice(0, 60) }
   }
   const back = readSession(file)
-  if (!back?.events) return { ok: false, reason: 'readback-failed', fileWritten: true }
-  if (!back.events.every((ev, i) => ev.seq === i)) {
+  if (!back?.events?.every?.((ev, i) => ev.seq === i)) {
     return { ok: false, reason: 'readback-seq-not-dense', fileWritten: true }
   }
 
-  /* ② **丢弃旧写句柄**——这是 92552af4 事故的真凶：
-         detach 不清理 tracker.writers，旧 cursor 会在之后把旧 seq 写回文件尾。
-         先删掉这一项，新句柄会从磁盘重新计算 cursor。 */
+  /* 丢弃旧写句柄（92552af4 事故真凶） */
   let writerDropped = false
   try {
     if (typeof writers?.get === 'function' && writers.get(sessionId) !== undefined) {
       if (typeof writers.delete === 'function') { writers.delete(sessionId); writerDropped = true }
-      else if (typeof writers.clear === 'function' && writers.size === 1) { writers.clear(); writerDropped = true }
       else return { ok: false, reason: 'writer-not-droppable', fileWritten: true }
-    } else {
-      writerDropped = true // 本来就没有句柄
-    }
+    } else writerDropped = true
   } catch (e) {
     return { ok: false, reason: 'writer-drop: ' + String(e?.message ?? e).slice(0, 50), fileWritten: true }
   }
 
-  /* ③ 让 registry 卸载再挂载：attach 时宿主从磁盘重建 Session 与写句柄，
-        内存 log / surface / 投影 / 轮次计数全部跟着磁盘走。 */
+  /* detach + attach 让宿主从磁盘重建 */
   let remounted = false
   try {
     await ctx.inject(['workspaceRegistry'], async (svcs) => {
@@ -184,25 +287,19 @@ export async function applyInPlaceSlim(ctx, sessionId, file, r, deps = {}) {
       }
       if (!ws) return
       try { await ws.detachSession(sessionId) } catch { /* 未挂载无妨 */ }
-      try { await ws.attachSession(sessionId); remounted = true } catch { /* 失败留待下次打开 */ }
+      try { await ws.attachSession(sessionId); remounted = true } catch { /* 留待下次打开 */ }
     })
-  } catch { /* 宿主无 workspaceRegistry */ }
+  } catch { /* 无 registry */ }
 
   try { rmProjcache(home, sessionId) } catch { /* ignore */ }
   try { const svc = ctx?.get?.('sessions'); if (typeof svc?.refresh === 'function') await svc.refresh() } catch { /* ignore */ }
 
-  /* ③.5 安全门：writer 已删但没能重新挂载 = 半死状态（内存没了、句柄没了）。
-     这种情况宁可让调用方回滚文件，也不要留下一个「打开了却写不进去」的会话。 */
   if (!remounted) {
     let stillLive = false
     try { stillLive = sessions?.get?.(sessionId) !== undefined } catch { /* ignore */ }
     if (stillLive) return { ok: false, reason: 'remount-failed', fileWritten: true }
   }
 
-  /* ④ 自证：内存实例（若已重新挂上）与磁盘一致。
-     attach 走的是宿主的 fromRestore，它会在尾部追加一个 detached 的 session/end-seed
-     （与 SK 六步里摘掉的那个同源）——所以内存比磁盘多 1 行是**正常形态**，
-     只要不是多出很多（说明 attach 没真正重建、还留着旧 log）。 */
   await new Promise((resolve) => setTimeout(resolve, 300))
   try {
     const check = readSession(file)
@@ -211,13 +308,43 @@ export async function applyInPlaceSlim(ctx, sessionId, file, r, deps = {}) {
     if (after && Array.isArray(after.log)) {
       const memLen = after.log.length
       const diskLen = check.events.length
+      /* attach 走 fromRestore 会多一个 detached end-seed，+1 属正常 */
       if (memLen !== diskLen && memLen !== diskLen + 1) {
-        return { ok: false, reason: `verify: mem-vs-disk-len(mem=${memLen},disk=${diskLen})`, fileWritten: true }
+        return { ok: false, reason: `verify: mem-vs-disk(mem=${memLen},disk=${diskLen})`, fileWritten: true }
       }
     }
   } catch (e) {
     return { ok: false, reason: 'verify: ' + String(e?.message ?? e).slice(0, 60), fileWritten: true }
   }
+  return { ok: true, mode: 'in-place', path: 'writer-drop-remount', writerDropped, remounted, rowsAfter: back.events.length }
+}
 
-  return { ok: true, mode: 'in-place', writerDropped, remounted, rowsAfter: back.events.length }
+export async function applyInPlaceSlim(ctx, sessionId, file, r, deps = {}) {
+  const { writeSession, readSession, backupPath } = deps
+  if (typeof writeSession !== 'function' || typeof readSession !== 'function') {
+    return { ok: false, reason: 'missing-deps' }
+  }
+  const agents = ctx?.get?.('agents')
+  const agent = typeof agents?.get === 'function' ? agents.get(sessionId) : undefined
+  if (agent?.status === 'running') return { ok: false, reason: 'agent-running' }
+
+  const restore = () => {
+    if (!backupPath) return false
+    try { copyFileSync(backupPath, file); return true } catch { return false }
+  }
+
+  const Session = await loadSessionCtor()
+  let first = null
+  if (Session) {
+    first = await surgeryWithSession(Session, ctx, sessionId, file, r, deps)
+    if (first.ok) return first
+    restore()
+  } else {
+    first = { ok: false, reason: 'no-session-ctor' }
+  }
+
+  const second = await surgeryByRemount(ctx, sessionId, file, r, deps)
+  if (second.ok) return { ...second, firstAttempt: first.reason }
+  restore()
+  return { ok: false, reason: `${first.reason} | ${second.reason}`, fileWritten: false }
 }
