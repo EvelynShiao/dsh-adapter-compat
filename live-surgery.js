@@ -193,7 +193,7 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
     return { ok: false, reason: 'swap: ' + String(e?.message ?? e).slice(0, 60), fileWritten: true }
   }
 
-  /* ④ 作废投影 cells */
+  /* ④ 作废投影 cells（增量状态只认事件流驱动，换 log 不会通知它们） */
   let projectionsReset = 0
   try {
     const registry = ctx.get?.('sessionProjections')
@@ -204,6 +204,21 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
       }
     }
   } catch { /* 跳过 */ }
+
+  /* ④.5 **把新投影写回缓存**（SK turns-del 同款，2026-10-08 的教训原文：
+     「活体投影落盘（否则客户端 baseline 比它旧）」。此前这里错写成删 projcache，
+     客户端拿不到新 baseline 就一直用旧渲染 → 用户看到「点了瘦身但没变化」。 */
+  let projectionWritten = false
+  try {
+    const cache = ctx.get?.('sessionProjectionCache')
+    if (cache && typeof cache.write === 'function' && live) {
+      await cache.write(live)
+      projectionWritten = true
+    }
+  } catch { /* 写失败再退回删缓存 */ }
+  if (!projectionWritten && typeof home === 'string' && home) {
+    try { rmProjcache(home, sessionId) } catch { /* ignore */ }
+  }
 
   /* ⑤ 修写游标 */
   try {
@@ -236,8 +251,7 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
   } catch (e) {
     return { ok: false, reason: 'verify: ' + String(e?.message ?? e).slice(0, 70), fileWritten: true }
   }
-  try { rmProjcache(home, sessionId) } catch { /* ignore */ }
-  return { ok: true, mode: 'in-place', path: 'session-six-step', projectionsReset, lastTurn, rowsAfter: back.events.length }
+  return { ok: true, mode: 'in-place', path: 'session-six-step', projectionsReset, projectionWritten, lastTurn, rowsAfter: back.events.length }
 }
 
 /* ── 路线 B：清 writer + 重挂（不需要 Session 类） ───────────────────── */

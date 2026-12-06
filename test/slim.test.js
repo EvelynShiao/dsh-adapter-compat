@@ -179,42 +179,50 @@ test('slimSession 全链：3 轮构造会话切除后 verify 不新增问题、�
   assert.ok(r.report.conflicts.length === 0)
 })
 
-test('planSlim：被 headerSeq 引用的 header 整条不剥，其余 header 照剥', () => {
+test('planSlim：developer/message 被删，它声明过的 header 也随之剥 tools', () => {
+  /* 2026-12-06 用户点名「工具已更新 新增 63 个也是注入残留」：developer/message
+     （source.kind=tool-registry）加入 SLIM_DEL_TYPES。它被删后，它的 headerSeq
+     不再需要保护——否则 header.tools 会留下来变成孤儿声明。 */
   seq = 0
   const mkTool = (n) => ({ name: n, description: '工具 ' + n })
   const events = [
     ev('turn/start', { turn: 1 }),
     ev('step/start', { turn: 1, step: 1 }),
-    // header A：被 developer/message 引用（tool-addition + tool-removal 混合声明）
     ev('request/header', { header: { config: { provider: 'p' }, tools: [mkTool('list_agents'), mkTool('bash'), mkTool('read')] } }),
-    ev('developer/message', { headerSeq: 2, message: { role: 'developer', source: { kind: 'tool-registry' }, content: [{ type: 'tool-addition', toolName: 'list_agents' }, { type: 'tool-removal', toolName: 'bash' }] } }),
+    ev('developer/message', { headerSeq: 2, message: { role: 'developer', source: { kind: 'tool-registry' }, content: [{ type: 'tool-addition', toolName: 'list_agents' }] } }),
     ev('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '问' }] }, { surfaceOp: 'append' }),
-    // header B：无引用 → tools 整字段剥
     ev('request/header', { header: { config: { provider: 'p' }, tools: [mkTool('write')] } }),
     ev('turn/end', { turn: 1, reason: { kind: 'completed' } }),
   ]
   const { removeSeqs, patched } = planSlim(events, {})
-  assert.deepEqual(removeSeqs, [], '本用例无整条删除')
-  /* 被引用的 header 整条不剥（2026-12-03 收紧：宿主对 tool-addition 校验
-     「恰好一个同名工具」、对 tool-removal 语义未知——原文合法即保持原样） */
-  assert.equal(patched.get(2), undefined, 'header A 原样保留，不进 patched')
+  assert.deepEqual(removeSeqs, [3], 'developer/message 整条删除')
+  const a = patched.get(2)
+  assert.ok(a, 'header A 应被处理（引用它的 developer/message 已删）')
+  assert.equal(a.data.header.tools, undefined, 'header A 的 tools 整字段剥掉')
   const b = patched.get(5)
   assert.ok(b, 'header B 应被处理')
   assert.equal(b.data.header.tools, undefined, 'header B 的 tools 整字段剥掉')
 })
 
-test('planSlim：tool-removal-only 的引用同样保护 header', () => {
+test('planSlim：保留区（keepTurns）里的 developer/message 仍然保护它的 header', () => {
+  /* 最近一轮不参与瘦身时，developer/message 会留在文件里；这时它的 headerSeq 必须原样
+     保留 header.tools，否则宿主校验「tool-addition 必须恰好一个同名工具」会挂。 */
   seq = 0
   const events = [
     ev('turn/start', { turn: 1 }),
     ev('step/start', { turn: 1, step: 1 }),
-    ev('request/header', { header: { config: { provider: 'p' }, tools: [{ name: 'bash', description: 'x' }] } }),
-    ev('developer/message', { headerSeq: 2, message: { role: 'developer', source: { kind: 'tool-registry' }, content: [{ type: 'tool-removal', toolName: 'ghost_tool' }] } }),
-    ev('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '问' }] }, { surfaceOp: 'append' }),
+    ev('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '早' }] }, { surfaceOp: 'append' }),
+    ev('assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'text', text: '答' }] } }, { surfaceOp: 'append' }),
     ev('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+    ev('turn/start', { turn: 2 }),
+    ev('step/start', { turn: 2, step: 1 }),
+    ev('request/header', { header: { config: { provider: 'p' }, tools: [{ name: 'bash', description: 'x' }] } }),
+    ev('developer/message', { headerSeq: 7, message: { role: 'developer', source: { kind: 'tool-registry' }, content: [{ type: 'tool-removal', toolName: 'ghost_tool' }] } }),
+    ev('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '问' }] }, { surfaceOp: 'append' }),
+    ev('turn/end', { turn: 2, reason: { kind: 'completed' } }),
   ]
-  const { patched } = planSlim(events, {})
-  assert.equal(patched.get(2), undefined, '被引用 header 原样保留')
+  const { patched } = planSlim(events, { keepTurns: 1 })
+  assert.equal(patched.get(7), undefined, '保留区里的 header 被 developer/message 引用，原样保留')
 })
 
 test('planSlim：空引用（手动命名）的 session/title 绝不删', () => {

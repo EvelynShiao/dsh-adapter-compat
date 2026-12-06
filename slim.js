@@ -29,6 +29,10 @@ export const SLIM_DEL_TYPES = new Set([
   'model/selection', 'session/title-llm-request',
   'agent/inbox/spliced',
   'request/context',
+  /* 2026-12-06 用户点名「工具已更新 新增 63 个」也是注入残留：developer/message 是工具注册表
+     变化声明（source.kind=tool-registry），UI 会渲染成一条「工具已更新」条目。删掉它不影响
+     工具可用性（工具列表在 request/header.tools 里），反而让对话干净。 */
+  'developer/message',
 ])
 
 /** 注入判定：user/message 的 source.kind 凡不是 'user' 的都是机器注入（上下文注入/通知）。 */
@@ -199,6 +203,8 @@ export function planSlim(events, options = {}) {
   const headerReferenced = new Set()
   for (const e of events) {
     if (e?.type !== 'developer/message') continue
+    /* developer/message 本身在 SLIM_DEL_TYPES 里会被删；只有保留区里的才需要保护它声明的 header。 */
+    if (!inKeepZone(e)) continue
     const hs = e.data?.headerSeq
     if (Number.isSafeInteger(hs)) headerReferenced.add(hs)
   }
