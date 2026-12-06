@@ -332,6 +332,28 @@ export function writeSession(path, header, events, opts = {}) {
   return { frames: parts.length, bytes: out.length, groups: groups.map((g) => g.length) };
 }
 
+/**
+ * 试算：把 header+events 按 writeSession 的同款分帧规则压一遍，返回压缩后字节数（不写盘）。
+ * 用途（2026-12-06）：瘦身删掉的多是**高重复、高压缩比**内容（reasoning / tool-call 结构），
+ * 剥完剩下正文重复度低、压缩率反而变差 —— 实测某会话字符省 9.6% 但磁盘涨 10.9%，
+ * 用户看体积「没生效」。所以写盘前先试算，变大就不做。
+ */
+export function previewSessionBytes(header, events, opts = {}) {
+  const bytesPerFrame = opts.bytesPerFrame ?? 65536;
+  const single = opts.singleEventFrames === true;
+  const parts = [zstdCompressSync(Buffer.from(JSON.stringify(header) + '\n', 'utf8'), CHECKSUM)];
+  let cur = []; let curBytes = 0; let total = parts[0].length;
+  const flush = () => { if (cur.length) { const b = zstdCompressSync(Buffer.from(cur.join(''), 'utf8'), CHECKSUM); total += b.length; cur = []; curBytes = 0 } };
+  for (const e of events) {
+    const line = JSON.stringify(e) + '\n';
+    const size = Buffer.byteLength(line, 'utf8');
+    if (single || (cur.length > 0 && curBytes + size > bytesPerFrame)) flush();
+    cur.push(line); curBytes += size;
+  }
+  flush();
+  return total;
+}
+
 // ───────────────────────────── 表层 fold（只用于读数，不做强校验） ─────────────────────────────
 
 /**

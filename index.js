@@ -96,7 +96,7 @@ import { fileURLToPath } from 'node:url'
 import { zstdCompressSync, constants as zstdConstants, zstdDecompressSync } from 'node:zlib'
 import { purgeSessionFile, readPendingLedger, writePendingLedger, assertRowsDense } from './purge.js'
 import { redactEventPayload, redactSessionFile } from './purge.js'
-import { readSession, writeSession, verify as verifySessionEvents } from './true-delete.js'
+import { readSession, writeSession, verify as verifySessionEvents, previewSessionBytes } from './true-delete.js'
 import { guardSessionFile, probeProtectedHead } from './head-guard.js'
 import { installWireTap, recordWireRequest, healBlankToolResults } from './wire-tap.js'
 import { healDeadAttachments } from './attachments.js'
@@ -2684,6 +2684,28 @@ export async function slimSessionFile(ctx, sessionId, options = {}) {
   let backupPath = null
   try { mkdirSync(backupDir, { recursive: true }); backupPath = backupDir + '/' + sessionId + '.jsonl.zstd'; copyFileSync(located.file, backupPath); result.backup = true } catch { result.backup = false }
 
+/* 压缩试算门（2026-12-06 用户实测「瘦身没生效」真因）：剥掉的多是高重复内容
+     （reasoning / tool-call 结构），原本被 zstd 压得很狠；剥完剩正文重复度低、压缩率变差，
+     实测某会话字符省 9.6% 磁盘却涨 10.9%。用户在 UI 看的是**体积**，涨了就等于没生效。
+     所以写盘前先压一遍试算：新文件不比旧文件小就不做，直接返回 NO_GAIN。 */
+  let beforeBytes = 0
+  try { beforeBytes = statSync(located.file).size } catch { /* ignore */ }
+  let afterBytes = 0
+  try { afterBytes = previewSessionBytes(r.header, r.slimmed) } catch { afterBytes = 0 }
+  if (beforeBytes > 0 && afterBytes > 0 && afterBytes >= beforeBytes) {
+    appendCompatLog('slim skipped(NO_GAIN) ' + sessionId.slice(0, 18) + ': ' + beforeBytes + ' -> ' + afterBytes + ' bytes')
+    return {
+      ok: true, write: false, skipped: true, reason: 'NO_COMPRESSION_GAIN',
+      id: sessionId, before: r.before, after: r.after, saved: r.saved,
+      beforeBytes, afterBytes, runtimeState: state,
+      message: '该会话删掉的内容原本压缩率很高，瘦身后体积反而更大，已跳过（不做无益改动）',
+    }
+  }
+  result.beforeBytes = beforeBytes
+  result.afterBytes = afterBytes
+
+  /* open（宿主持有）：走原地手术——它会写盘 + 换内存 + 修 cursor，做完即时生效。
+     cold：直接写盘（宿主没持有，写完清投影即可）。 */
   /* open（宿主持有）：走原地手术——它会写盘 + 换内存 + 修 cursor，做完即时生效。
      cold：直接写盘（宿主没持有，写完清投影即可）。 */
   if (state === 'open') {
@@ -2697,6 +2719,10 @@ export async function slimSessionFile(ctx, sessionId, options = {}) {
       throw Object.assign(new Error('该会话仍在宿主内存中，原地手术前置不成立（' + surgery.reason + '）；请重启 DSH 后再瘦身'), { code: 'SESSION_HELD' })
     }
     result.mode = 'in-place'
+    result.path = surgery.path
+    result.projectionWritten = surgery.projectionWritten
+    result.writerDropped = surgery.writerDropped
+    result.remounted = surgery.remounted
     result.projectionsReset = surgery.projectionsReset
     result.lastTurn = surgery.lastTurn
     try { result.bytes = statSync(located.file).size } catch { /* ignore */ }
