@@ -201,7 +201,17 @@ export function planSlim(events, options = {}) {
   for (const sr of stepRanges) {
     const keeper = Number.isSafeInteger(sr.turn) ? keeperStepByTurn.get(sr.turn) : undefined
     if (!keeper || keeper === sr) continue
-    if (firstSystemSeq !== null && firstSystemSeq >= sr.start && firstSystemSeq <= sr.end) continue
+    /* 含受保护系统头的 step：**只留 system/message 与 step 包裹**，其余事件照删——
+       整段跳过会让该步的正文留下（实测 79 轮里漏 1 轮）。 */
+    if (firstSystemSeq !== null && firstSystemSeq >= sr.start && firstSystemSeq <= sr.end) {
+      for (let s = sr.start; s <= sr.end; s++) {
+        if (s === firstSystemSeq) continue
+        const ev2 = events[s]
+        if (ev2?.type === 'step/start' || ev2?.type === 'step/end') continue
+        dropStepSeqs.add(s)
+      }
+      continue
+    }
     for (let s = sr.start; s <= sr.end; s++) dropStepSeqs.add(s)
   }
   for (const [, seqs] of assistantsByTurn) {
