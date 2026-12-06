@@ -168,6 +168,42 @@ export function planSlim(events, options = {}) {
     assistantsByTurn.get(t).push(e.seq)
   }
   const keptAnchorSeq = new Set() // 必须无条件保留的 assistant/message
+  /* 2026-12-06 用户要求「一轮里只要最后那段总结，中间的正文不要」——
+     **不能只撕 assistant 的 text**：每条中间 assistant 都带着 tool-call 宣告，
+     撕一半会让 tool/call、tool/result 变成悬空链（实测 25 个会话 step/end:openTools）。
+     正确做法与 delete-turn 删整轮同理：把中间的 step 整段删掉（step/start..step/end
+     连同其中的 assistant / tool/call / tool/result 一起走），轮内 step 由 excise 重编号。 */
+  const stepRanges = []
+  {
+    let cur = null
+    for (const e of events) {
+      if (e?.type === 'step/start') cur = { turn: e.data?.turn, step: e.data?.step, start: e.seq }
+      if (e?.type === 'step/end' && cur) { cur.end = e.seq; stepRanges.push(cur); cur = null }
+    }
+  }
+  const keeperStepByTurn = new Map() // turn -> 保留的 step range
+  for (const sr of stepRanges) {
+    if (!Number.isSafeInteger(sr.turn)) continue
+    let hasText = false
+    for (let s = sr.start; s <= sr.end; s++) {
+      const ev = events[s]
+      if (ev?.type !== 'assistant/message') continue
+      const c = ev.data?.message?.content
+      if (Array.isArray(c) && c.some((b) => b?.type === 'text' && String(b.text ?? '').trim() !== '')) { hasText = true; break }
+    }
+    if (hasText) keeperStepByTurn.set(sr.turn, sr) // 后出现的覆盖 → 天然取最后一个含正文的 step
+  }
+  /* 受保护系统头（表层第一个 system/message，宿主 protectedHead 硬要求）所在的 step 绝不删：
+     删掉它 → no-system-head 拒载。2026-12-06 全库实测 15 例。 */
+  let firstSystemSeq = null
+  for (const e of events) { if (e?.type === 'system/message') { firstSystemSeq = e.seq; break } }
+  const dropStepSeqs = new Set()
+  for (const sr of stepRanges) {
+    const keeper = Number.isSafeInteger(sr.turn) ? keeperStepByTurn.get(sr.turn) : undefined
+    if (!keeper || keeper === sr) continue
+    if (firstSystemSeq !== null && firstSystemSeq >= sr.start && firstSystemSeq <= sr.end) continue
+    for (let s = sr.start; s <= sr.end; s++) dropStepSeqs.add(s)
+  }
   for (const [, seqs] of assistantsByTurn) {
     const last = seqs[seqs.length - 1]
     const hasText = (seq) => {
@@ -227,6 +263,12 @@ export function planSlim(events, options = {}) {
   }
 
   for (const e of events) {
+    /* 中间 step 整段删除（见上方 keeperStepByTurn 说明） */
+    if (dropStepSeqs.has(e.seq)) {
+      if (e?.type !== 'step/start' && e?.type !== 'step/end') deleted += 1
+      removeSeqs.push(e.seq)
+      continue
+    }
     const t = e?.type
     /* 被压缩摘要遮蔽的节点：只剥内容、绝不删事件（保 compaction span 连续，见上方注释）。 */
     if (protectedByCompaction.has(e.seq)) {
@@ -357,6 +399,31 @@ export function planSlim(events, options = {}) {
  *            removed, conflicts, keptTurns}}
  *   ok = 瘦身**未新增** verify problems（基线自带问题不背锅）。
  */
+/**
+ * 轮内 step 重编号（2026-12-06）：删掉中间的 step 后，剩下来的 step 编号会从 2、3 起，
+ * 而宿主门禁要求每轮 step 从 1 连续（step/start@N 报错）。这里按出现顺序重排 1..n，
+ * 并把该 step 内所有带 data.step 的事件一起改（与 delete-turn 的轮内重编号同款）。
+ */
+export function renumberTurnSteps(rows) {
+  const stepMap = new Map()
+  let next = 1
+  for (const e of rows) {
+    if (e?.type === 'turn/start') { stepMap.clear(); next = 1; continue }
+    if (e?.type === 'turn/end') { stepMap.clear(); continue }
+    if (e?.type === 'step/start') {
+      const old = e.data?.step
+      if (Number.isSafeInteger(old)) stepMap.set(old, next)
+      e.data.step = next
+      next += 1
+      continue
+    }
+    if (Number.isSafeInteger(e?.data?.step) && stepMap.has(e.data.step)) {
+      e.data.step = stepMap.get(e.data.step)
+    }
+  }
+  return rows
+}
+
 export function slimSession(file, options = {}) {
   const keepTurns = Number.isFinite(options.keepTurns) && options.keepTurns > 0 ? Math.floor(options.keepTurns) : 0
   const { header, events } = readSession(file)
@@ -371,6 +438,8 @@ export function slimSession(file, options = {}) {
   }
   const prepped = events.map((e) => patched.get(e.seq) ?? e)
   const r = excise(header, prepped, removeSeqs, {})
+  /* 中间 step 被整段删除后，剩下的 step 编号会断层 → 按出现顺序重排 1..n */
+  try { renumberTurnSteps(r.events) } catch { /* 重编号失败交给 verify 拦 */ }
   const after = JSON.stringify(r.events).length
   const v = verify(r.header, r.events, { id: header.id })
   const problems = v.problems ?? []
