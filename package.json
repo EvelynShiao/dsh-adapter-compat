@@ -62,5 +62,9 @@
       ],
       "inject": []
     }
-  }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-session": ">=0.1.0"
+  },
+  "peerDependenciesMeta": {}
 }
