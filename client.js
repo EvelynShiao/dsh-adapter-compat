@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
     const exports = module.exports
     const React = require('react')
     const primitives = require('@deepseek-ai/dsh-client-ui-primitives')
-    const { createElement: h, useState, useEffect, useCallback, useRef } = React
+    const { createElement: h, useState, useEffect, useCallback, useMemo, useRef } = React
     /* ── ModelSelect：仿 MemorySelect（分组下拉 + 可搜索 + 选中勾）────────────── */
     function ModelSelect({ value, options, disabled, placeholder, ariaLabel, onChange, searchable = false, searchPlaceholder }) {
       const [open, setOpen] = React.useState(false)
@@ -367,9 +367,11 @@ window.__ModuleLoader__.load({
       errNotFound: '会话或目标工作区不存在（可能已被删除）',
       errOther: '移动失败',
       orderNav: '侧栏排序',
-      /* 压缩 .txt 出口 + 版本分页器（2026-10-16） */
-      exitNav: '压缩出口 / 自然语言协议 / 版本分页器',
-      exitDesc: '压缩摘要的 .txt 出口开关、知识库/通用自然语言协议等全局开关（写 config 顶层，API 通道与 LDW 车道同时生效）、LDW 独立设置、标题前缀，以及「版本切换」按钮的显隐（改完即时生效）',
+      /* 压缩 .txt 出口 + 版本分页器（2026-10-16）；2026-12-06 拆成两块 */
+      longSessionNav: '长会话与分叉会话',
+      longSessionDesc: '版本切换按钮、长会话滚动优化、自动压缩（改完即时生效，不用重启）',
+      exitNav: '会话出口处理',
+      exitDesc: '压缩摘要的 .txt 出口、各级阈值、纯聊天、中文工具名、知识库/通用自然语言协议等全局开关（写 config 顶层，API 通道与 LDW 车道同时生效）',
       directThresholdLabel: '.txt 直接发送阈值',
       directThresholdDesc: 'API 通道不装附件（HTTP JSON 直传），此值仅作显示与未来兼容；LDW 车道用它判定大输入走 .txt',
       txtChunkLabel: '附件分段阈值',
@@ -405,7 +407,7 @@ window.__ModuleLoader__.load({
       titleModelBlockMissing: 'patch.yml 里没有 session-title-llm 块——重启 DSH 让 webin 自愈补块后再设置。',
       titleModelRestartNote: '改完重启 DSH 生效',
       pagerLabel: '「版本切换」按钮',
-      pagerDesc: '分叉会话 / 修改过对话后出现在消息下方的版本分页器（dsh-easyrewrite 提供）',
+      pagerDesc: '分叉会话 / 修改过对话后出现在消息下方的版本分页器',
       pagerHidden: '已隐藏',
       pagerShown: '显示中',
       /* [B线 2026-10-24] 消息流懒渲染 */
@@ -525,11 +527,30 @@ window.__ModuleLoader__.load({
       invOrphanDone: '已移入备份 {count} 条（{kb} KB）→ {dir}',
       invOrphanTooFresh: '{count} 条太新（<5 分钟）跳过，防新建竞态',
       invUnknown: '未知$',
-      /* 会话日志修复分区文案（2026-10-13） */
-      healNav: '会话日志修复',
+      /* 会话优化分区文案（2026-12-06 由「会话日志修复」改名并接管优化类项目） */
+      healNav: '会话优化',
       healMain: '清理与体检',
-      healMainDesc: '三个开关、保存选项、全面体检与修复结果（默认收起）',
-      healDesc: '清理会话日志里的残缺工具结果与失效附件（断流/加载失败/附件对象丢失留下），修复前自动备份',
+      healMainDesc: '清理会话日志里的残缺工具结果与失效附件（断流/加载失败/附件对象丢失留下），修复前自动备份',
+      healDesc: '会话优化：日志清理与体检、自动瘦身、扫描与校准频率、手动瘦身、长会话与分叉会话、会话出口处理',
+      slimManualNav: '会话瘦身（手动）',
+      slimManualDesc: '逐条或批量把大会话的旧轮次物理切除（只留最后正文，无占位符）；勾选后点瘦身，再点一次确认',
+      slimSearch: '搜索会话或工作区',
+      slimArchivedOn: '含已归档',
+      slimArchivedOff: '不含已归档',
+      slimSelected: '已选',
+      slimSelectedRun: '瘦身选中项',
+      slimConfirmBatch: '确认瘦身 {count} 条',
+      slimBatchProgress: '第 {done}/{total} 条',
+      slimSelectGroup: '全选本组',
+      slimRun: '瘦身',
+      slimConfirmOne: '确认瘦身',
+      slimDone: '瘦身完成',
+      slimFailed: '瘦身失败',
+      slimBatchDone: '批量瘦身完成 {count} 条',
+      slimBatchPartial: '成功 {done} 条，失败 {failed} 条',
+      slimSizeUnit: ' KB',
+      slimLiveGuard: '该会话正在宿主里打开，先切到别的会话再瘦身',
+      slimNote: '瘦身是真删（物理切除旧轮次），不可逆；正在生成的会话会被跳过。',
       healBoot: '开机自动扫',
       healBootDesc: '启动 15 秒后一次性扫描并修复（不加定时器，不常驻）',
       healSend: '发送前扫',
@@ -642,8 +663,10 @@ window.__ModuleLoader__.load({
       errNotFound: 'Session or target workspace not found (may have been deleted)',
       errOther: 'Move failed',
       orderNav: 'Sidebar ordering',
-      exitNav: 'Compaction exit / NL protocol / version pager',
-      exitDesc: 'Switches for the comp-summary .txt exit, KB/general NL protocol and other global switches (written to the top-level config keys, effective on both the API channel and the LDW lane), LDW custom settings, the title prefix, and the visibility of the "version pager" button (takes effect immediately)',
+      longSessionNav: 'Long sessions & forks',
+      longSessionDesc: 'Version pager button, long-session scroll optimization, auto compaction (applies immediately, no restart)',
+      exitNav: 'Session egress handling',
+      exitDesc: 'The comp-summary .txt exit, thresholds, chat-only, Chinese tool names, KB/general NL protocol and other global switches (written to the top-level config keys, effective on both the API channel and the LDW lane)',
       directThresholdLabel: '.txt direct-send threshold',
       directThresholdDesc: 'The API channel never attaches files (HTTP JSON straight through); this value is for display and future compatibility only. The LDW lane uses it to decide when large inputs go as .txt',
       txtChunkLabel: 'Attachment chunk size',
@@ -679,7 +702,7 @@ window.__ModuleLoader__.load({
       titleModelRestartNote: 'restart DSH to take effect',
       titlePrefixDesc: 'On: machine-generated session titles carry an "LDW " prefix on the LDW web lane (prefix-based cleanup relies on it); off: as-is',
       pagerLabel: '"Version pager" button',
-      pagerDesc: 'The version pager that appears under messages for forked/edited conversations (provided by dsh-easyrewrite)',
+      pagerDesc: 'The version pager that appears under messages for forked/edited conversations',
       pagerHidden: 'Hidden',
       pagerShown: 'Visible',
       renderFxLabel: 'Long-session scroll optimization',
@@ -792,10 +815,29 @@ window.__ModuleLoader__.load({
       invOrphanDone: 'Moved {count} to backup ({kb} KB) → {dir}',
       invOrphanTooFresh: '{count} too fresh (<5 min), skipped to avoid a create race',
       invUnknown: 'Unknown',
-      healNav: 'Session log repair',
+      healNav: 'Session optimization',
       healMain: 'Cleanup & checkup',
-      healMainDesc: 'Three switches, save options, full checkup and repair results (collapsed by default)',
-      healDesc: 'Cleans broken tool results and dead attachments out of session logs (left by interrupted streams/load failures/lost attachment objects); auto-backup before repair',
+      healMainDesc: 'Cleans broken tool results and dead attachments out of session logs (left by interrupted streams/load failures/lost attachment objects); auto-backup before repair',
+      healDesc: 'Session optimization: log cleanup & checkup, auto slimming, scan & calibration cadence, manual slimming, long sessions & forks, session egress handling',
+      slimManualNav: 'Manual slimming',
+      slimManualDesc: 'Physically excises old turns of large sessions, one by one or in bulk (keeps only final text, no placeholders); tick items, press slim, then confirm',
+      slimSearch: 'Search session or workspace',
+      slimArchivedOn: 'Including archived',
+      slimArchivedOff: 'Excluding archived',
+      slimSelected: 'Selected',
+      slimSelectedRun: 'Slim selected',
+      slimConfirmBatch: 'Confirm slimming {count} sessions',
+      slimBatchProgress: '{done}/{total}',
+      slimSelectGroup: 'Select group',
+      slimRun: 'Slim',
+      slimConfirmOne: 'Confirm',
+      slimDone: 'Slimmed',
+      slimFailed: 'Slim failed',
+      slimBatchDone: 'Slimmed {count} sessions',
+      slimBatchPartial: '{done} ok, {failed} failed',
+      slimSizeUnit: ' KB',
+      slimLiveGuard: 'This session is open in the host — switch to another session first',
+      slimNote: 'Slimming is a true delete (old turns are physically excised) and irreversible; generating sessions are skipped.',
       healBoot: 'Scan at boot',
       healBootDesc: 'One scan+repair 15s after startup (no timers, nothing resident)',
       healSend: 'Scan before send',
@@ -913,6 +955,7 @@ window.__ModuleLoader__.load({
       .ac-btn-primary { border-color: var(--dsw-alias-state-business-primary); color: var(--dsw-alias-state-business-primary); }
       .ac-overlay { position: fixed; inset: 0; z-index: 1200; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .38); }
       .ac-modal { width: min(560px, calc(100vw - 24px)); max-height: min(74vh, 620px); display: flex; flex-direction: column; box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l2); border-radius: 14px; background: var(--dsw-alias-bg-base); box-shadow: 0 12px 40px rgba(0, 0, 0, .25); overflow: hidden; }
+      .ac-modal-wide { width: min(760px, calc(100vw - 24px)); max-height: min(84vh, 760px); }
       .ac-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--dsw-alias-border-l2); }
       .ac-modal-title { font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); }
       .ac-modal-body { flex: 1; overflow-y: auto; padding: 12px 16px; display: flex; flex-direction: column; gap: 12px; }
@@ -1358,7 +1401,6 @@ window.__ModuleLoader__.load({
               autoCompaction: prefs.autoCompaction === true,
               kbProtocol: prefs.kbProtocol !== false,
               nlToolProtocol: prefs.nlToolProtocol === true,
-              titlePrefix: prefs.titlePrefix !== false,
               /** 全局 .txt 三件套（2026-10-21 用户定案「都要弄上」）：
                *  directSendThresholdChars/txtChunkBytes/chatOnly 写 webin config 同源。 */
               directSendThresholdChars: Math.max(0, Number(prefs.directSendThresholdChars) || 0),
@@ -1366,20 +1408,10 @@ window.__ModuleLoader__.load({
               chatOnly: prefs.chatOnly === true,
               /** 中文工具名（2026-10-24）：同源 webin config。 */
               zhToolNames: prefs.zhToolNames === true,
-              /** LDW 独立模式（2026-11-12）：跟随=后端清 ldw 段五键；独立=ldwCustom 落段。
-               *  跟随模式不发 ldwCustom——避免把回显的全局值写进独立段攒残留。 */
-              ldwFollowGlobal: prefs.ldwFollowGlobal !== false,
-              ...(prefs.ldwFollowGlobal === false ? {
-                ldwCustom: {
-                  chatOnly: prefs.ldwCustom?.chatOnly === true,
-                  zhToolNames: prefs.ldwCustom?.zhToolNames === true,
-                  kbProtocol: prefs.ldwCustom?.kbProtocol === true,
-                  nlToolProtocol: prefs.ldwCustom?.nlToolProtocol === true,
-                  txtChunkBytes: Math.max(0, Number(prefs.ldwCustom?.txtChunkBytes) || 0),
-                },
-              } : {}),
-              /* 标题生成模型已拆分为独立面板 TitleModelSection（2026-11-23 用户要求与
-                 「压缩出口」同级），不再随本面板全量 POST。 */
+              /* 2026-12-06 用户定案「LDW 该由 LDW 自己控制，与 adapter 无关」：
+                 titlePrefix / ldwFollowGlobal / ldwCustom 三组键本面板不再发送。
+                 后端 writeExitPrefs 是「缺键不动」的 patch 语义（每键 !== undefined 才处理），
+                 所以配置原样保留、只是这里不再有入口。 */
             }),
           })
           if (r.ok && r.data && r.data.ok) {
@@ -1396,14 +1428,16 @@ window.__ModuleLoader__.load({
         }
       }
 
-      /* 折叠项（2026-10-16 用户要求「每个大项加折叠、默认折叠」）：
-         外层 Fold 提供标题与展开按钮，内容才是真正的控件。
-         好处：在「会话与提示词」里它一定以**一行可见标题**出现，不会被误认为「没做进来」。 */
-      const wrap = (kids) => h(Fold, { title: t('exitNav'), desc: t('exitDesc') }, ...kids)
-
-      if (!prefs) {
-        return wrap([h('div', { className: 'ac-row-desc' }, t('loadingPrefs'))])
-      }
+      /* 2026-12-06 用户定案：原来的「压缩出口 / 自然语言协议 / 版本分页器」一个折叠块拆成两块 ——
+         ①长会话与分叉会话：版本切换按钮 + 长会话滚动优化 + 自动压缩
+         ②会话出口处理：压缩 .txt 出口、各级阈值、纯聊天、中文工具名、知识库 NL、通用 NL
+         两块共用同一份 prefs 与同一个 save（各自带保存按钮，note 共享）。 */
+      const loadingBlock = h('div', { className: 'ac-settings' },
+        h(Fold, { title: t('longSessionNav'), desc: t('longSessionDesc') },
+          h('div', { className: 'ac-row-desc' }, t('loadingPrefs'))),
+        h(Fold, { title: t('exitNav'), desc: t('exitDesc') },
+          h('div', { className: 'ac-row-desc' }, t('loadingPrefs'))))
+      if (!prefs) return loadingBlock
 
       const pagerRow = h('div', { className: 'ac-row' },
         h('div', null,
@@ -1521,56 +1555,18 @@ window.__ModuleLoader__.load({
           onClick: () => setPrefs((p) => ({ ...p, nlToolProtocol: p.nlToolProtocol === true ? false : true })),
         }, prefs.nlToolProtocol === true ? t('on') : t('off')))
 
-      /* LDW 独立模式（2026-11-12）：跟随全局/独立设置。独立时渲染五键编辑行
-         （写 config.ldw 段，仅 LDW 车道读）；跟随模式不渲染（保存时后端清段内五键）。 */
-      const ldwToggleRow = (key, label) => h('div', { className: 'ac-row' },
-        h('div', null,
-          h('div', { className: 'ac-row-title' }, 'LDW·' + label),
-          h('div', { className: 'ac-row-desc' }, t('ldwIndependentDesc'))),
-        h('button', {
-          className: 'ac-btn',
-          onClick: () => setPrefs((p) => ({ ...p, ldwCustom: { ...p.ldwCustom, [key]: !(p.ldwCustom?.[key] === true) } })),
-        }, prefs.ldwCustom?.[key] === true ? t('on') : t('off')))
-      const ldwNumberRow = (key, label, step) => h('div', { className: 'ac-row' },
-        h('div', null,
-          h('div', { className: 'ac-row-title' }, 'LDW·' + label),
-          h('div', { className: 'ac-row-desc' }, t('ldwIndependentDesc'))),
-        h('input', {
-          className: 'ac-btn',
-          type: 'number', min: 0, step, style: { width: '140px' },
-          value: String(prefs.ldwCustom?.[key] ?? 0),
-          onChange: (e) => setPrefs((p) => ({ ...p, ldwCustom: { ...p.ldwCustom, [key]: Math.max(0, Number(String(e.target.value).replace(/\D/g, '')) || 0) } })),
-        }))
-      const ldwFollowRow = h('div', { className: 'ac-row' },
-        h('div', null,
-          h('div', { className: 'ac-row-title' }, t('ldwFollowLabel')),
-          h('div', { className: 'ac-row-desc' }, t('ldwFollowDesc'))),
-        h('button', {
-          className: 'ac-btn',
-          onClick: () => setPrefs((p) => ({ ...p, ldwFollowGlobal: p.ldwFollowGlobal === false })),
-        }, prefs.ldwFollowGlobal === false ? t('followIndependent') : t('followGlobal')))
-      const ldwRows = prefs.ldwFollowGlobal === false ? [
-        ldwToggleRow('chatOnly', t('chatOnlyLabel')),
-        ldwToggleRow('zhToolNames', t('zhToolNamesLabel')),
-        ldwToggleRow('kbProtocol', t('kbLabel')),
-        ldwToggleRow('nlToolProtocol', t('nlToolLabel')),
-        ldwNumberRow('txtChunkBytes', t('txtChunkLabel'), 10240),
-      ] : []
-      const titleRow = h('div', { className: 'ac-row' },
-        h('div', null,
-          h('div', { className: 'ac-row-title' }, t('titlePrefixLabel')),
-          h('div', { className: 'ac-row-desc' }, t('titlePrefixDesc'))),
-        h('button', {
-          className: 'ac-btn',
-          onClick: () => setPrefs((p) => ({ ...p, titlePrefix: p.titlePrefix !== false ? false : true })),
-        }, prefs.titlePrefix !== false ? t('on') : t('off')))
-      /* 标题生成模型行已迁出 → 独立面板 TitleModelSection（与压缩出口同级）。 */
+      /* 2026-12-06 用户定案：LDW 跟随全局 / LDW 独立五键 / 标题 LDW 前缀 —— 整组移除。
+         理由：这些本就该由 LDW 侧（webin）自己控制，adapter 不该有入口。 */
 
-      const foot = h('div', { className: 'ac-row' },
+      const footOf = () => h('div', { className: 'ac-row' },
         h('div', { className: 'ac-row-desc' }, note || t('exitNote')),
         h('button', { className: 'ac-btn', disabled: busy, onClick: () => void save() }, busy ? t('saving') : t('save')))
 
-      return wrap([pagerRow, renderFxRow, autoCompactRow, modeRow, thresholdRow, directThresholdRow, txtChunkRow, chatOnlyRow, zhRow, kbRow, nlRow, ldwFollowRow, ...ldwRows, titleRow, foot])
+      return h('div', { className: 'ac-settings' },
+        h(Fold, { title: t('longSessionNav'), desc: t('longSessionDesc') },
+          pagerRow, renderFxRow, autoCompactRow, footOf()),
+        h(Fold, { title: t('exitNav'), desc: t('exitDesc') },
+          modeRow, thresholdRow, directThresholdRow, txtChunkRow, chatOnlyRow, zhRow, kbRow, nlRow, footOf()))
     }
 
     /* 链条编辑器需要的宿主上下文：从 apply 注入的 ctx 读取（modelDirectories/agents）。 */
@@ -1757,12 +1753,15 @@ window.__ModuleLoader__.load({
      *  ⚠️ 依赖 ac-* 样式表：必须由 ensureStyles() 注入 —— 此前唯一注入点挂在已退役、
      *  从未渲染的 MoveSessionSection 的 useEffect 里 ⇒ 样式表从未进页面 ⇒ 行没有分隔线、
      *  按钮不靠右、排版不居中（裸 HTML 默认样式）。这就是「展开位置不对」的根因。 */
-    function Fold({ title, desc, children, defaultOpen = false }) {
+    function Fold({ title, desc, children, defaultOpen = false, onOpen }) {
       const [open, setOpen] = useState(defaultOpen)
       const [configOpen, setConfigOpen] = useState(false)
       const toggleOpen = () => {
         if (open) { setOpen(false); setConfigOpen(false) } else setOpen(true)
       }
+      /* onOpen：展开后「打开」直接开弹窗（原有面板形态），不把面板内容内联进页面。
+         与 session-kit 的 SessionKitFoldRow 完全同构——折叠行只负责入口，面板自己弹。 */
+      const handleOpen = () => { if (typeof onOpen === 'function') onOpen(); else setConfigOpen((v) => !v) }
       ensureStyles()
       return h('div', { className: 'ac-fold' },
         h('div', { className: 'ac-fold-row' },
@@ -1771,7 +1770,7 @@ window.__ModuleLoader__.load({
               `${open ? '▾' : '▸'} ${title}`),
             open && desc ? h('small', { className: 'ac-fold-hint' }, desc) : null),
           h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
-            open ? h(primitives.Button, { variant: 'primary', onClick: () => setConfigOpen((v) => !v) }, t('open')) : null,
+            open ? h(primitives.Button, { variant: 'primary', onClick: handleOpen }, t('open')) : null,
             h(primitives.Button, { variant: 'outline', onClick: toggleOpen },
               open ? t('stateCollapse') : t('stateExpand')))),
         open && configOpen ? h('div', { className: 'ac-fold-body' }, children) : null)
@@ -2171,6 +2170,189 @@ window.__ModuleLoader__.load({
           h('button', { className: 'ac-btn', disabled: busy, onClick: () => void save() }, busy ? t('saving') : t('save'))))
     }
 
+    /* ── 会话瘦身（手动）─────────────────────────────────────────────
+       2026-12-06 用户定案：从 session-kit 的「会话瘦身」面板搬到本插件（会话优化页）。
+       数据源与动作都在本插件自己的路由上（/slim-list、/slim），所以这实际上是**回家**——
+       原来只是 UI 壳借住在 session-kit，现在 UI 也归本插件，跨插件引用少一条。
+       功能对齐原面板：按工作区折叠 + 本地搜索 + 单条/批量勾选瘦身 + 归档可见性。 */
+    const SLIM_EXPAND_KEY_AC = 'dsh-adapter-compat.slim.expanded'
+    function readSlimExpandedAc() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(SLIM_EXPAND_KEY_AC) || 'null')
+        return parsed && typeof parsed === 'object' ? parsed : {}
+      } catch { return {} }
+    }
+    function writeSlimExpandedAc(map) {
+      try { localStorage.setItem(SLIM_EXPAND_KEY_AC, JSON.stringify(map)) } catch { /* 记不住不影响瘦身 */ }
+    }
+
+    function SlimManualBlock({ onClose }) {
+      const [list, setList] = useState(null)
+      const [error, setError] = useState('')
+      const [note, setNote] = useState('')
+      const [busy, setBusy] = useState('')
+      const [confirm, setConfirm] = useState('')
+      const [checked, setChecked] = useState(() => new Set())
+      const [expanded, setExpanded] = useState(readSlimExpandedAc)
+      const [search, setSearch] = useState('')
+      const [batch, setBatch] = useState(null)
+      const [confirmBatch, setConfirmBatch] = useState(false)
+      const [showArchived, setShowArchived] = useState(false)
+
+      const load = useCallback(async () => {
+        setError('')
+        try {
+          const r = await fetchJson('/dsh-adapter-compat/slim-list' + (showArchived ? '?archived=1' : ''))
+          if (r.ok && r.data && Array.isArray(r.data.value)) setList(r.data.value)
+          else setError(t('loadFailed'))
+        } catch (e) { setError(t('loadFailed')) }
+      }, [showArchived])
+
+      useEffect(() => { void load() }, [load])
+
+      /* 单条瘦身请求的唯一出口（单条与批量共用），响应是扁平对象。 */
+      const slimRequest = async (sessionId) => {
+        const r = await fetchJson('/dsh-adapter-compat/slim', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId, write: true }),
+        })
+        if (!r.ok || !r.data || r.data.ok !== true) {
+          const code = r.data && r.data.error ? r.data.error : ('HTTP ' + String(r.ok))
+          const msg = /open in the host|switch to another/i.test(String(code)) ? t('slimLiveGuard') : String(code)
+          throw new Error(msg)
+        }
+        return Math.max(0, Math.round(((r.data.before || 0) - (r.data.after || 0)) / 1024))
+      }
+
+      const slimOne = async (sessionId) => {
+        if (confirm !== sessionId) { setConfirm(sessionId); return }
+        if (busy !== '' || batch !== null) return
+        setConfirm(''); setBusy(sessionId); setNote(''); setError('')
+        try {
+          const savedKB = await slimRequest(sessionId)
+          setNote(`${t('slimDone')}：-${savedKB}${t('slimSizeUnit')}`)
+          await load()
+        } catch (e) { setError(`${t('slimFailed')}: ${String(e && e.message ? e.message : e)}`) }
+        finally { setBusy('') }
+      }
+
+      const groupKeyOf = (g) => g.workspacePath || g.workspaceTitle
+      const isExpanded = (key) => expanded[key] === true
+      const toggleExpanded = (key) => setExpanded((prev) => {
+        const next = { ...prev, [key]: !(prev[key] === true) }
+        writeSlimExpandedAc(next)
+        return next
+      })
+      const toggleChecked = (id) => setChecked((prev) => {
+        const next = new Set(prev)
+        if (next.has(id)) next.delete(id); else next.add(id)
+        return next
+      })
+      const toggleGroup = (group) => setChecked((prev) => {
+        const next = new Set(prev)
+        const all = group.sessions.every((s) => next.has(s.id))
+        for (const s of group.sessions) { if (all) next.delete(s.id); else next.add(s.id) }
+        return next
+      })
+
+      const q = search.trim().toLocaleLowerCase()
+      const groups = useMemo(() => {
+        const src = Array.isArray(list) ? list : []
+        if (q === '') return src
+        const out = []
+        for (const g of src) {
+          const groupMatched = String(g.workspaceTitle || '').toLocaleLowerCase().includes(q)
+          const sessions = groupMatched ? g.sessions : g.sessions.filter((s) =>
+            String(s.title || '').toLocaleLowerCase().includes(q) || String(s.id).toLocaleLowerCase().includes(q))
+          if (sessions.length > 0) out.push({ ...g, sessions })
+        }
+        return out
+      }, [list, q])
+
+      const flat = useMemo(() => groups.flatMap((g) => g.sessions), [groups])
+      const selected = useMemo(() => flat.filter((s) => checked.has(s.id)), [flat, checked])
+
+      const slimSelected = async () => {
+        if (selected.length === 0 || busy !== '' || batch !== null) return
+        if (!confirmBatch) { setConfirmBatch(true); return }
+        setConfirmBatch(false)
+        const targets = selected.map((s) => ({ id: s.id, title: s.title || String(s.id).slice(0, 12) }))
+        setBatch({ done: 0, total: targets.length }); setNote(''); setError('')
+        let ok = 0; let savedKB = 0
+        const fails = []
+        for (let i = 0; i < targets.length; i++) {
+          try { savedKB += await slimRequest(targets[i].id); ok++ }
+          catch (e) { fails.push(`${targets[i].title}:${String(e && e.message ? e.message : e).slice(0, 60)}`) }
+          setBatch({ done: i + 1, total: targets.length })
+        }
+        setBatch(null); setChecked(new Set())
+        setNote(fails.length === 0
+          ? `${t('slimBatchDone').replace('{count}', String(ok))}：-${savedKB}${t('slimSizeUnit')}`
+          : `${t('slimBatchPartial').replace('{done}', String(ok)).replace('{failed}', String(fails.length))} · ${fails[0]}`)
+        await load().catch(() => undefined)
+      }
+
+      const body = list === null
+        ? h('div', { className: 'ac-row-desc' }, error || t('loading'))
+        : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+            h('div', { className: 'ac-row' },
+              h('input', {
+                className: 'ac-btn', type: 'text', placeholder: t('slimSearch'),
+                style: { flex: 1, minWidth: 0 }, value: search,
+                onChange: (e) => setSearch(e.currentTarget.value),
+              }),
+              h('button', {
+                className: 'ac-btn',
+                onClick: () => setShowArchived((v) => !v),
+              }, showArchived ? t('slimArchivedOn') : t('slimArchivedOff'))),
+            h('div', { className: 'ac-row' },
+              h('div', { className: 'ac-row-desc' },
+                `${t('slimSelected')} ${selected.length} / ${flat.length}`
+                + (batch ? ` · ${t('slimBatchProgress').replace('{done}', String(batch.done)).replace('{total}', String(batch.total))}` : '')),
+              h('div', { style: { display: 'flex', gap: '8px' } },
+                confirmBatch
+                  ? h('button', { className: 'ac-btn ac-btn-primary', disabled: batch !== null, onClick: () => void slimSelected() },
+                      t('slimConfirmBatch').replace('{count}', String(selected.length)))
+                  : h('button', { className: 'ac-btn ac-btn-primary', disabled: selected.length === 0 || batch !== null, onClick: () => void slimSelected() },
+                      t('slimSelectedRun')),
+                confirmBatch ? h('button', { className: 'ac-btn', onClick: () => setConfirmBatch(false) }, t('invCancel')) : null)),
+            ...groups.map((group) => {
+              const key = groupKeyOf(group)
+              const rows = (isExpanded(key) ? group.sessions : []).map((s) => h('div', { key: s.id, className: 'ac-session' },
+                h('input', { type: 'checkbox', checked: checked.has(s.id), onChange: () => toggleChecked(s.id), style: { transform: 'scale(1.2)' } }),
+                h('div', { style: { minWidth: 0, flex: 1 } },
+                  h('div', { className: 'ac-session-name' }, s.title || String(s.id).slice(0, 18)),
+                  h('div', { className: 'ac-session-hint' }, `${String(s.id).slice(0, 24)} · ${Math.max(1, Math.round((Number(s.sizeBytes) || 0) / 1024))}${t('slimSizeUnit')}`)),
+                confirm === s.id
+                  ? h('button', { className: 'ac-btn ac-btn-primary', disabled: busy !== '' || batch !== null, onClick: () => void slimOne(s.id) }, t('slimConfirmOne'))
+                  : h('button', { className: 'ac-btn', disabled: busy !== '' || batch !== null, onClick: () => void slimOne(s.id) },
+                      busy === s.id ? t('running') : t('slimRun'))))
+              return h('div', { key, style: { borderTop: '1px solid var(--dsw-alias-border-subtle, #3333)', paddingTop: '6px' } },
+                h('div', { className: 'ac-row' },
+                  h('div', null,
+                    h('div', { className: 'ac-row-title' }, `${isExpanded(key) ? '▾' : '▸'} ${group.workspaceTitle || t('ungrouped')}`),
+                    h('div', { className: 'ac-row-desc' }, `${group.sessions.length} 条会话`)),
+                  h('div', { style: { display: 'flex', gap: '8px' } },
+                    h('button', { className: 'ac-btn', onClick: () => toggleGroup(group) }, t('slimSelectGroup')),
+                    h('button', { className: 'ac-btn', onClick: () => toggleExpanded(key) }, isExpanded(key) ? t('stateCollapse') : t('stateExpand')))),
+                ...rows)
+            }),
+            note ? h('div', { className: 'ac-notice ac-notice-ok' }, note) : null,
+            error ? h('div', { className: 'ac-notice ac-notice-err' }, error) : null,
+            h('div', { className: 'ac-row-desc' }, t('slimNote')))
+
+      /* 面板形态与原有「会话瘦身」一致：点折叠行的「打开」后**弹出**这个面板，
+         不是内联塞进设置页（2026-12-06 用户驳回内联版）。 */
+      return h('div', { className: 'ac-overlay', onClick: (e) => { if (e.target === e.currentTarget && typeof onClose === 'function') onClose() } },
+        h('div', { className: 'ac-modal ac-modal-wide' },
+          h('div', { className: 'ac-modal-head' },
+            h('div', { className: 'ac-modal-title' }, t('slimManualNav')),
+            h('button', { className: 'ac-btn', onClick: () => typeof onClose === 'function' && onClose() }, t('close'))),
+          h('div', { className: 'ac-modal-body' }, body),
+          h('div', { className: 'ac-modal-foot' },
+            h('button', { className: 'ac-btn', onClick: () => typeof onClose === 'function' && onClose() }, t('close')))))
+    }
+
     function HealSection() {      const [opts, setOpts] = useState({ bootScan: false, sendScan: false, skipUnchanged: false })
       const [manualBusy, setManualBusy] = useState('')
       const [manualNote, setManualNote] = useState('')
@@ -2181,6 +2363,8 @@ window.__ModuleLoader__.load({
       const [checking, setChecking] = useState(false)
       const [fixing, setFixing] = useState(false)
       const [fixResult, setFixResult] = useState(null)
+      /* 会话瘦身面板的开合（2026-12-06：面板仍走弹窗，只把归属换到本插件）。 */
+      const [slimOpen, setSlimOpen] = useState(false)
 
       useEffect(() => {
         let dead = false
@@ -2342,7 +2526,7 @@ window.__ModuleLoader__.load({
             h(Fold, { key: 'cadence', title: t('cadNav'), desc: t('cadDesc') },
               h('div', { className: 'ac-row-desc' }, t('cadChangeTitle')),
               checkRow('changeRescan', t('cadRescan'), t('cadRescanDesc')),
-              checkRow('changePurge', t('cadPurge'), t('cadPurgeDesc')),
+              /* 2026-12-06 用户定案：删掉「真删除扫描」（changePurge）——旧机制已被清零。 */
               checkRow('changeHeadGuard', t('cadHead'), t('cadHeadDesc')),
               numRow('watchDebounceMs', t('cadDebounce'), t('cadDebounceDesc'), { min: 0.2, max: 600, unit: t('unitSec'), scale: 1000 }),
               numRow('watchPollMs', t('cadPoll'), t('cadPollDesc'), { min: 5, max: 3600, unit: t('unitSec'), scale: 1000 }),
@@ -2359,14 +2543,19 @@ window.__ModuleLoader__.load({
                   manualBtn('/dsh-adapter-compat/calibrate-now', t('cadManualCal'), 'cal'),
                   manualBtn('/dsh-adapter-compat/warm-now', t('cadManualWarm'), 'warm'))),
               h('div', { className: 'ac-row-desc' }, manualNote || t('cadRestartHint'))),
-            h(Fold, { key: 'inv', title: t('invNav'), desc: t('invDesc') }, h(InvisibleBlock)),
-            h(Fold, { key: 'sub', title: t('subNav'), desc: t('subDesc') }, h(SubagentBlock)),
-            h(Fold, { key: 'ver', title: t('verNav'), desc: t('verDesc') }, h(VersionsBlock)))
+            /* 2026-12-06 用户定案：不可见会话清理 / 子代理对话清理 / 版本家族与磁盘占用
+               三项归「会话管理」（session-kit 页），本页不再渲染。
+               手动瘦身从 session-kit 页移到这里（本页 = 会话优化，瘦身属优化）。 */
+            h(Fold, { key: 'slim', title: t('slimManualNav'), desc: t('slimManualDesc'), onOpen: () => setSlimOpen(true) }),
+            /* 2026-12-06 拆成两块并归入本页：长会话与分叉会话 / 会话出口处理。
+               两块由 ExitSection 内部各自渲染 Fold（共用一份 prefs 与 save）。 */
+            h(ExitSection))
         : h('div', { className: 'ac-row-desc' }, t('loadingPrefs'))
 
       return h('div', { className: 'ac-settings' },
         h('div', { className: 'ac-intro' }, t('healDesc')),
-        body)
+        body,
+        slimOpen ? h(SlimManualBlock, { onClose: () => setSlimOpen(false) }) : null)
     }
 
     function apply(ctx) {
@@ -2406,118 +2595,15 @@ window.__ModuleLoader__.load({
         /* 注册失败不影响插件其余部分 */
       }
 
-      /* 2026-10-16（用户要求「session-kit 也弄吧」）：压缩出口**真正挂进**
-         「会话与提示词」分区内部 —— session-kit 已在它的 settings.section 注册里
-         声明子插槽 `dsh-session-kit.settings.extra`（children 表）并在组件里 renderSlot。
-         slot 机制：注册进未声明的槽位会抛「is not declared」⇒ 走 ctx.slots.inject，
-         它按声明 epoch 触发；声明不出现就永不触发（= session-kit 没装/没开也不报错）。
-         兜底：session-kit 不在时保留独立分区（order 36）；子插槽一旦挂上就撤掉兜底，避免重复。 */
-      let standaloneExitDispose = null
-      let nestedExitActive = false
-      let injectThrew = ''
-      let standaloneTitleDispose = null
-      let titleModelNestedActive = false
-      try {
-        ctx.effect(() => ctx.slots.inject(SK_EXTRA, () => {
-          try {
-            const dispose = ctx.slots.register({
-              name: SK_EXTRA,
-              id: `${NS}-exit`,
-              order: 0,
-            }, ExitSection)
-            /* ⚠️ 只有**注册成功**才置位。上一版先置位再注册：register 一旦抛错
-               （槽位其实没声明），标志位已是 true ⇒ 兜底分区被静默跳过 ⇒ 两边都不显示。
-               这就是「压缩出口根本不出现」的根因。 */
-            nestedExitActive = true
-            try {
-              if (typeof standaloneExitDispose === 'function') {
-                standaloneExitDispose()
-                standaloneExitDispose = null
-              }
-            } catch { /* ignore */ }
-            return dispose
-          } catch (error) {
-            injectThrew = String(error && error.message ? error.message : error).slice(0, 120)
-            nestedExitActive = false
-            return () => {}
-          }
-        }), `${NS}: exit section (session-kit sub-slot)`)
-      } catch (error) {
-        injectThrew = String(error && error.message ? error.message : error).slice(0, 120)
-        nestedExitActive = false
-      }
-      try {
-        ctx.effect(() => ctx.slots.inject('settings.section', () => {
-          if (nestedExitActive) return () => {}
-          const dispose = ctx.slots.register({
-            name: 'settings.section',
-            id: `${NS}-exit-standalone`,
-            order: 36,
-            locale: NS,
-            label: () => t('exitNav'),
-          }, ExitSection)
-          standaloneExitDispose = dispose
-          return dispose
-        }), `${NS}: exit section (fallback)`)
-      } catch {
-        /* 注册失败不影响插件其余部分 */
-      }
-      /* 标题生成模型独立面板（2026-11-23）：SK_EXTRA order 2（与压缩出口 order 0 并排）；
-         session-kit 不在时走独立 settings.section 兜底（order 38），与压缩出口兜底互不影响。
-         双注册防重复的模式与压缩出口同款：子插槽注册成功才置位，兜底看到置位就撤。 */
-      try {
-        ctx.effect(() => ctx.slots.inject(SK_EXTRA, () => {
-          try {
-            const dispose = ctx.slots.register({ name: SK_EXTRA, id: `${NS}-title-model`, order: 2 }, () => h(ModelContext.Provider, { value: applyCtx }, h(TitleModelSection)))
-            titleModelNestedActive = true
-            try {
-              if (typeof standaloneTitleDispose === 'function') {
-                standaloneTitleDispose()
-                standaloneTitleDispose = null
-              }
-            } catch { /* ignore */ }
-            return dispose
-          } catch (error) {
-            titleModelNestedActive = false
-            return () => {}
-          }
-        }), `${NS}: title model section (session-kit sub-slot)`)
-      } catch { titleModelNestedActive = false }
-      try {
-        ctx.effect(() => ctx.slots.inject('settings.section', () => {
-          if (titleModelNestedActive) return () => {}
-          const dispose = ctx.slots.register({
-            name: 'settings.section',
-            id: `${NS}-title-model-standalone`,
-            order: 38,
-            locale: NS,
-            label: () => t('titleModelNav'),
-          }, () => h(ModelContext.Provider, { value: applyCtx }, h(TitleModelSection)))
-          standaloneTitleDispose = dispose
-          return dispose
-        }), `${NS}: title model section (fallback)`)
-      } catch {
-        /* 注册失败不影响插件其余部分 */
-      }
-      /* 侧边栏入口显隐卡片挂进 session-kit 的 SK_EXTRA 子插槽（order 1，与压缩出口
-         order 0 并排；list 插槽多条目共存）。四组折叠引擎已于 2026-11-26 整体移除。 */
-      try {
-        ctx.effect(() => ctx.slots.inject(SK_EXTRA, () => {
-          try {
-            const dispose = ctx.slots.register({
-              name: SK_EXTRA,
-              id: `${NS}-sidebar-entries`,
-              order: 1,
-            }, SidebarEntriesSection)
-            return dispose
-          } catch {
-            /* 注册失败不影响其余部分 */
-            return () => {}
-          }
-        }), `${NS}: sidebar entries section (session-kit sub-slot)`)
-      } catch {
-        /* ignore */
-      }
+      /* 2026-12-06 用户定案（归属重排）：
+           adapter = 「会话优化」独立页 —— 清理与体检 / 自动瘦身 / 扫描与校准频率 /
+           会话瘦身（手动）/ 长会话与分叉会话 / 会话出口处理。
+         原先挂进 session-kit 子插槽的三块（压缩出口、标题生成模型、侧边栏入口）连同兜底
+         双注册一并撤除：前两者已并入本页两块折叠；侧边栏入口与标题生成模型归 session-kit
+         「会话管理」页自己挂载。本插件不再往 SK_EXTRA 注册任何条目 —— 跨插件子插槽引用
+         从 3 处降到 0 处，两插件各自独立可装。 */
+      const injectThrew = ''
+
 
       /* 2026-10-16（用户要求「紧致点」）：不可见会话清理**并入**「会话日志修复」分区，
          不再单开顶级分区 —— 上面的 HealSection 里渲染 h(InvisibleBlock)。 */
@@ -2541,9 +2627,9 @@ window.__ModuleLoader__.load({
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            marker: 'adapter-client-9999.9.11-foldref',
-            nested: nestedExitActive,
-            fallback: typeof standaloneExitDispose === 'function',
+            marker: 'adapter-client-9999.9.12-ownpages',
+            /* 2026-12-06：本插件已不再往 SK_EXTRA 注册任何条目，skExtraEntries 只作为
+               「session-kit 是否已声明子插槽」的旁证保留（0 = 已声明无条目）。 */
             skExtraEntries,
             injectThrew,
           }),
