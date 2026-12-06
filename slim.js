@@ -181,8 +181,22 @@ export function planSlim(events, options = {}) {
       if (e?.type === 'step/end' && cur) { cur.end = e.seq; stepRanges.push(cur); cur = null }
     }
   }
+  /* 含真实 user 消息的 step **绝对不许整段删**：用户自己发的话不是「中间叙述」。
+     2026-12-06 事故：step 级删除把含 user 的中间步骤整段删掉，5 个会话丢了 70 条用户消息。
+     这里先标出禁区，dropStepSeqs 计算时跳过。 */
+  const stepHasRealUser = new Set() // step 起始 seq -> 是否含真实 user
   const keeperStepByTurn = new Map() // turn -> 保留的 step range
   for (const sr of stepRanges) {
+    /* 先扫一遍：该 step 里有没有真实 user 消息（kind=user 且正文非空） */
+    let hasRealUser = false
+    for (let s = sr.start; s <= sr.end; s++) {
+      const ev0 = events[s]
+      if (ev0?.type !== 'user/message') continue
+      if (String(ev0.data?.source?.kind ?? '') !== 'user') continue
+      const c0 = ev0.data?.content
+      if (Array.isArray(c0) && c0.some((b) => b?.type === 'text' && String(b.text ?? '').trim() !== '')) { hasRealUser = true; break }
+    }
+    if (hasRealUser) stepHasRealUser.add(sr.start)
     if (!Number.isSafeInteger(sr.turn)) continue
     let hasText = false
     for (let s = sr.start; s <= sr.end; s++) {
@@ -199,6 +213,7 @@ export function planSlim(events, options = {}) {
   for (const e of events) { if (e?.type === 'system/message') { firstSystemSeq = e.seq; break } }
   const dropStepSeqs = new Set()
   for (const sr of stepRanges) {
+    if (stepHasRealUser.has(sr.start)) continue // 含用户消息的 step 永删不得
     const keeper = Number.isSafeInteger(sr.turn) ? keeperStepByTurn.get(sr.turn) : undefined
     if (!keeper || keeper === sr) continue
     /* 含受保护系统头的 step：**只留 system/message 与 step 包裹**，其余事件照删——
@@ -397,6 +412,18 @@ export function planSlim(events, options = {}) {
     for (const k of [...patched.keys()]) {
       if (patched.get(k)?.type === 'assistant/message') { patched.delete(k); peeledAssistants = Math.max(0, peeledAssistants - 1) }
     }
+  }
+  /* 最后一道硬保险（2026-12-06 事故后加）：removeSeqs 里绝不允许出现真实 user/message。
+     任何逻辑分支漏判都在这里兜住——宁可不瘦，也不能删用户的话。 */
+  const userGuard = removeSeqs.filter((sq) => {
+    const ev = events[sq]
+    if (ev?.type !== 'user/message') return false
+    if (String(ev.data?.source?.kind ?? '') !== 'user') return false
+    return true
+  })
+  if (userGuard.length > 0) {
+    const drop = new Set(userGuard)
+    for (let i = removeSeqs.length - 1; i >= 0; i--) if (drop.has(removeSeqs[i])) removeSeqs.splice(i, 1)
   }
   return { removeSeqs, patched, keptFromSeq, plan: { deleted, peeledHeaders, peeledAssistants, peeledSysHeads }, hasCompaction }
 }

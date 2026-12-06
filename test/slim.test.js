@@ -247,3 +247,46 @@ test('slimSession：digest 参数废除（传入被忽略，不再有占位符�
   assert.equal(slim.SLIM_PLACEHOLDER, undefined)
   assert.ok(events.length > 0)
 })
+
+test('planSlim：含真实 user 消息的中间 step 绝不整段删除（2026-12-06 事故回归）', () => {
+  /* 事故：step 级删除把含用户消息的中间步骤整段删掉，5 个会话丢了 70 条用户消息。 */
+  seq = 0
+  const events = [
+    ev('turn/start', { turn: 1 }),
+    ev('step/start', { turn: 1, step: 1 }),
+    ev('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '第一问' }] }, { surfaceOp: 'append' }),
+    ev('assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'text', text: '回答一' }] } }, { surfaceOp: 'append' }),
+    ev('step/end', { turn: 1, step: 1 }),
+    ev('step/start', { turn: 1, step: 2 }),
+    ev('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '第二问' }] }, { surfaceOp: 'append' }),
+    ev('assistant/message', { turn: 1, step: 2, message: { content: [{ type: 'text', text: '回答二' }] } }, { surfaceOp: 'append' }),
+    ev('step/end', { turn: 1, step: 2 }),
+    ev('step/start', { turn: 1, step: 3 }),
+    ev('assistant/message', { turn: 1, step: 3, message: { content: [{ type: 'text', text: '最后一答' }] } }, { surfaceOp: 'append' }),
+    ev('step/end', { turn: 1, step: 3 }),
+    ev('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  const { removeSeqs } = planSlim(events, {})
+  const removedUser = events.filter((e) => removeSeqs.includes(e.seq) && e.type === 'user/message')
+  assert.equal(removedUser.length, 0, '任何真实 user/message 都不许被删')
+  assert.ok(!removeSeqs.includes(6), '第二问所在 step 不许删')
+})
+
+test('planSlim：removeSeqs 永不含真实 user（硬保险）', () => {
+  seq = 0
+  const events = [
+    ev('turn/start', { turn: 1 }),
+    ev('step/start', { turn: 1, step: 1 }),
+    ev('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '问' }] }, { surfaceOp: 'append' }),
+    ev('assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'text', text: '答' }] } }, { surfaceOp: 'append' }),
+    ev('step/end', { turn: 1, step: 1 }),
+    ev('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  const { removeSeqs } = planSlim(events, {})
+  for (const sq of removeSeqs) {
+    const e = events[sq]
+    if (e?.type === 'user/message' && e.data?.source?.kind === 'user') {
+      assert.fail(`removeSeqs 含真实 user seq=${sq}`)
+    }
+  }
+})
