@@ -156,7 +156,10 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
      「打开着但没在跑」的会话根本没有 agent 实例（2026-12-06 用户实测：
      报 no-live-handle 却拒绝一个没运行的会话）。agent 缺失时跳过第 ⑥ 步（修 lastTurn），
      其余五步照做。 */
-  if (!live || !handle) return { ok: false, reason: 'no-live-handle' }
+  if (!live || !handle) {
+    /* 带上具体缺哪个，下次用户报错就能直接定位，不必再猜。 */
+    return { ok: false, reason: 'no-live-handle(live=' + Boolean(live) + ',handle=' + Boolean(handle) + ')' }
+  }
 
   /* ① 落盘 + 读回 */
   try { writeSession(file, r.header, r.slimmed) } catch (e) {
@@ -268,6 +271,25 @@ async function surgeryByRemount(ctx, sessionId, file, r, deps) {
   const persistence = ctx?.get?.('sessionPersistence')
   const writers = persistence?.tracker?.writers
   const handle = typeof writers?.get === 'function' ? writers.get(sessionId) : undefined
+  /* 只有写句柄、内存里没有 live 实例：最简单的安全路径就是「写盘 + 丢弃句柄」——
+     内存里没有旧 log 需要同步，句柄一删就没有任何东西会用旧 cursor 回写，
+     宿主下次访问时自然按新文件重建。不碰 detach/attach（那条路实测不重建实例）。 */
+  if (!live && handle) {
+    try { writeSession(file, r.header, r.slimmed) } catch (e) {
+      return { ok: false, reason: 'write: ' + String(e?.message ?? e).slice(0, 60) }
+    }
+    const back2 = readSession(file)
+    if (!back2?.events?.every?.((ev, i) => ev.seq === i)) return { ok: false, reason: 'readback-seq-not-dense', fileWritten: true }
+    try {
+      if (typeof writers?.delete === 'function') writers.delete(sessionId)
+      else return { ok: false, reason: 'writer-not-droppable', fileWritten: true }
+    } catch (e) {
+      return { ok: false, reason: 'writer-drop: ' + String(e?.message ?? e).slice(0, 50), fileWritten: true }
+    }
+    try { rmProjcache(home, sessionId) } catch { /* ignore */ }
+    try { const svc = ctx?.get?.('sessions'); if (typeof svc?.refresh === 'function') await svc.refresh() } catch { /* ignore */ }
+    return { ok: true, mode: 'in-place', path: 'writer-drop-only', writerDropped: true, remounted: false, rowsAfter: back2.events.length }
+  }
   if (!live && !handle) return { ok: false, reason: 'not-held' }
 
   try { writeSession(file, r.header, r.slimmed) } catch (e) {
