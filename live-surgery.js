@@ -156,9 +156,12 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
      「打开着但没在跑」的会话根本没有 agent 实例（2026-12-06 用户实测：
      报 no-live-handle 却拒绝一个没运行的会话）。agent 缺失时跳过第 ⑥ 步（修 lastTurn），
      其余五步照做。 */
-  if (!live || !handle) {
-    /* 带上具体缺哪个，下次用户报错就能直接定位，不必再猜。 */
-    return { ok: false, reason: 'no-live-handle(live=' + Boolean(live) + ',handle=' + Boolean(handle) + ')' }
+  /* live 是唯一硬前提（内存里有实例才需要原地同步）；handle 与 agent 都可缺——
+     「打开着但没生成过」的会话常常既没有 agent、也可能尚未注册写句柄，
+     这两样缺失都不影响「换内存 log」本身：没有句柄就没有旧 cursor 会回写，
+     没有 agent 就没有 phase.lastTurn 要修。 */
+  if (!live) {
+    return { ok: false, reason: 'no-live(live=false,handle=' + Boolean(handle) + ',agent=' + Boolean(agent) + ')' }
   }
 
   /* ① 落盘 + 读回 */
@@ -173,7 +176,7 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
   /* ② 宿主门禁重建实例 */
   let rebuilt
   try {
-    rebuilt = Session.fromRestore(sessionId, back.events, back.header, Number(handle.state?.inheritedEventCount ?? 0) || 0, 'detached', [])
+    rebuilt = Session.fromRestore(sessionId, back.events, back.header, Number(handle?.state?.inheritedEventCount ?? 0) || 0, 'detached', [])
     /* fromRestore 尾部会补一个 detached 的 session/end-seed；原地编辑不开新生命周期，摘掉。 */
     const tail = rebuilt.log.at(-1)
     if (rebuilt.log.length === back.events.length + 1 && tail?.seq === back.events.length &&
@@ -228,11 +231,14 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
   }
 
   /* ⑤ 修写游标 */
+  let cursorApplied = false
   try {
-    if (handle.state && typeof handle.state === 'object') {
+    if (handle && handle.state && typeof handle.state === 'object') {
       handle.state.cursor = back.events.length
       handle.observedLength = back.events.length
-    } else return { ok: false, reason: 'cursor-unavailable', fileWritten: true }
+      cursorApplied = true
+    }
+    /* 没有写句柄 = 没有旧 cursor 会回写，跳过本步是安全的（不是失败）。 */
   } catch { return { ok: false, reason: 'cursor-write-failed', fileWritten: true } }
 
   /* ⑥ 修轮次计数 */
@@ -258,7 +264,7 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
   } catch (e) {
     return { ok: false, reason: 'verify: ' + String(e?.message ?? e).slice(0, 70), fileWritten: true }
   }
-  return { ok: true, mode: 'in-place', path: 'session-six-step', projectionsReset, projectionWritten, lastTurn, rowsAfter: back.events.length }
+  return { ok: true, mode: 'in-place', path: 'session-six-step', projectionsReset, projectionWritten, cursorApplied, lastTurn, rowsAfter: back.events.length }
 }
 
 /* ── 路线 B：清 writer + 重挂（不需要 Session 类） ───────────────────── */
