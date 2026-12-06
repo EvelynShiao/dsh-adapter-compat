@@ -152,7 +152,11 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
   const agent = typeof agents?.get === 'function' ? agents.get(sessionId) : undefined
   const persistence = ctx?.get?.('sessionPersistence')
   const handle = persistence?.tracker?.writers?.get?.(sessionId)
-  if (!live || !handle || !agent) return { ok: false, reason: 'no-live-handle' }
+  /* live（内存会话实例）+ handle（写句柄）是硬前提；**agent 只在会话真正生成时才存在**——
+     「打开着但没在跑」的会话根本没有 agent 实例（2026-12-06 用户实测：
+     报 no-live-handle 却拒绝一个没运行的会话）。agent 缺失时跳过第 ⑥ 步（修 lastTurn），
+     其余五步照做。 */
+  if (!live || !handle) return { ok: false, reason: 'no-live-handle' }
 
   /* ① 落盘 + 读回 */
   try { writeSession(file, r.header, r.slimmed) } catch (e) {
@@ -235,11 +239,11 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
     for (const ev of rebuilt.log) {
       if (ev.type === 'turn/start' && Number.isSafeInteger(ev.data?.turn) && ev.data.turn > maxTurn) maxTurn = ev.data.turn
     }
-    if (agent.phase?.kind === 'idle' || agent.phase?.kind === 'maintenance') {
+    if (agent && (agent.phase?.kind === 'idle' || agent.phase?.kind === 'maintenance')) {
       lastTurn = { from: agent.phase.lastTurn, to: maxTurn }
       agent.phase.lastTurn = maxTurn
     }
-    try { if (typeof live.surface?.contentGeneration === 'number') agent.requestSurfaceGeneration = live.surface.contentGeneration } catch { /* ignore */ }
+    try { if (agent && typeof live.surface?.contentGeneration === 'number') agent.requestSurfaceGeneration = live.surface.contentGeneration } catch { /* ignore */ }
   } catch { /* ignore */ }
 
   /* ⑦ 自证 */
