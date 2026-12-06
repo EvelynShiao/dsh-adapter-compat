@@ -1742,11 +1742,12 @@ export async function warmProjectionTitles(ctx, options = {}) {
         if (exists) {
           // 已存在的记录只在日志里真有标题事件时才重建，避免无谓 I/O
           if (!events.some((event) => event?.type === 'session/title')) continue
-          const inheritedRepair = Number(entry?.inheritedEventCount ?? header?.inheritedEventCount ?? 0) || 0
+          /* 瘦身后事件数变少，句柄里的 inheritedEventCount 可能是旧值（超出日志长度）→ clamp */
+          const inheritedRepair = Math.min(Math.max(0, Number(entry?.inheritedEventCount ?? header?.inheritedEventCount ?? 0) || 0), events.length)
           cache.coldSnapshot(header, inheritedRepair, events)
           stats.repaired += 1
         } else {
-          const inherited = Number(entry?.inheritedEventCount ?? header?.inheritedEventCount ?? 0) || 0
+          const inherited = Math.min(Math.max(0, Number(entry?.inheritedEventCount ?? header?.inheritedEventCount ?? 0) || 0), events.length)
           cache.coldSnapshot(header, inherited, events)
           stats.rebuilt += 1
         }

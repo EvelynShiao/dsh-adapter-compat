@@ -176,7 +176,15 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
   /* ② 宿主门禁重建实例 */
   let rebuilt
   try {
-    rebuilt = Session.fromRestore(sessionId, back.events, back.header, Number(handle?.state?.inheritedEventCount ?? 0) || 0, 'detached', [])
+    /* inheritedEventCount 必须 **clamp 到新日志长度以内**（2026-12-06 实锤）：
+       写句柄里记的是**瘦身前**的继承前缀长度（例如 5738），而瘦身后事件只剩 598 条，
+       fromRestore 会校验「继承条数 ≤ 日志条数」，直接抛
+       `session inherited event count exceeds its event log` → 手术失败。
+       用户表现就是「点第一次失败、点第二次才成」——因为第一次失败后路线 B 顺手丢了
+       写句柄，第二次 inheritedEventCount 变 0 才过。这里直接 clamp，一次就成。 */
+    const inheritedRaw = Number(handle?.state?.inheritedEventCount ?? 0) || 0
+    const inherited = Math.min(Math.max(0, inheritedRaw), back.events.length)
+    rebuilt = Session.fromRestore(sessionId, back.events, back.header, inherited, 'detached', [])
     /* fromRestore 尾部会补一个 detached 的 session/end-seed；原地编辑不开新生命周期，摘掉。 */
     const tail = rebuilt.log.at(-1)
     if (rebuilt.log.length === back.events.length + 1 && tail?.seq === back.events.length &&
@@ -236,6 +244,9 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
     if (handle && handle.state && typeof handle.state === 'object') {
       handle.state.cursor = back.events.length
       handle.observedLength = back.events.length
+      /* inheritedEventCount 也一并收敛到新长度：瘦身后事件数变少，旧值会让后续
+         fromRestore / 冷快照继续报「继承条数超出事件日志」（2026-12-06 实锤）。 */
+      if (handle.state.inheritedEventCount !== undefined) handle.state.inheritedEventCount = inherited
       cursorApplied = true
     }
     /* 没有写句柄 = 没有旧 cursor 会回写，跳过本步是安全的（不是失败）。 */
