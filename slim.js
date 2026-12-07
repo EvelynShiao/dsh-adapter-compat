@@ -185,6 +185,7 @@ export function planSlim(events, options = {}) {
      2026-12-06 事故：step 级删除把含 user 的中间步骤整段删掉，5 个会话丢了 70 条用户消息。
      这里先标出禁区，dropStepSeqs 计算时跳过。 */
   const stepHasRealUser = new Set() // step 起始 seq -> 是否含真实 user
+  const userStepRanges = [] // 含真实 user 的 step 区间（这些步不删，但里面 assistant 正文要清）
   const keeperStepByTurn = new Map() // turn -> 保留的 step range
   for (const sr of stepRanges) {
     /* 先扫一遍：该 step 里有没有真实 user 消息（kind=user 且正文非空） */
@@ -197,6 +198,7 @@ export function planSlim(events, options = {}) {
       if (Array.isArray(c0) && c0.some((b) => b?.type === 'text' && String(b.text ?? '').trim() !== '')) { hasRealUser = true; break }
     }
     if (hasRealUser) stepHasRealUser.add(sr.start)
+    if (hasRealUser) userStepRanges.push({ start: sr.start, end: sr.end })
     if (!Number.isSafeInteger(sr.turn)) continue
     let hasText = false
     for (let s = sr.start; s <= sr.end; s++) {
@@ -363,6 +365,32 @@ export function planSlim(events, options = {}) {
     }
     if (SLIM_DEL_TYPES.has(t) || isInjectUser(e)) { removeSeqs.push(e.seq); deleted += 1; continue }
     if (t === 'assistant/message') {
+      /* 含真实 user 的 step：不删（保用户消息），但其中的 assistant 正文要清——
+         否则「中间正文消失」在这类步上失效（实测 42 轮残留）。只清 text 内容，
+         保留块结构与 reasoning/tool-call，避免破坏工具链。 */
+      {
+        const inUserStep = userStepRanges.some((rg) => e.seq >= rg.start && e.seq <= rg.end)
+        if (inUserStep) {
+          const turn0 = e.data?.turn
+          const keeperStep0 = Number.isSafeInteger(turn0) ? keeperStepByTurn.get(turn0) : undefined
+          const isKeeper0 = keeperStep0 ? (e.seq >= keeperStep0.start && e.seq <= keeperStep0.end) : false
+          if (keeperStep0 !== undefined && !isKeeper0) {
+            const cc0 = e.data?.message?.content
+            if (Array.isArray(cc0) && cc0.some((b) => b?.type === 'text' && String(b.text ?? '').trim() !== '')) {
+              const out0 = structuredClone(e)
+              /* 关键（2026-12-07 实锤 session-2dab85de seq95）：tool/call 事件在 SLIM_DEL_TYPES 里
+                 会被删除，而 assistant 的 tool-call **块**若留着，就变成「宣告了工具但没执行」
+                 → 宿主 gate 报 step/end:openTools。所以这里必须把 text 与 tool-call 块一并去掉，
+                 只留 reasoning（纯思考块宿主不校验配对）。 */
+              out0.data.message.content = cc0.filter((b) => b?.type !== 'text' && b?.type !== 'tool-call')
+              if (out0.data.stream !== undefined) out0.data.stream = []
+              patched.set(e.seq, out0)
+              peeledAssistants += 1
+              continue
+            }
+          }
+        }
+      }
       const p = peelAssistant(e)
       /* 空骨架锚点（2026-12-04）：该轮没有任何带正文的 assistant 时，最后一条必须保留，
          否则轮里只剩 user 没有响应 → 会话「只有自己发的消息」，新消息发不出去。
