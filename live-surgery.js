@@ -240,6 +240,7 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
 
   /* ⑤ 修写游标 */
   let cursorApplied = false
+  let writerDroppedLate = false
   try {
     if (handle && handle.state && typeof handle.state === 'object') {
       handle.state.cursor = back.events.length
@@ -250,7 +251,17 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
       cursorApplied = true
     }
     /* 没有写句柄 = 没有旧 cursor 会回写，跳过本步是安全的（不是失败）。 */
-  } catch { return { ok: false, reason: 'cursor-write-failed', fileWritten: true } }
+  } catch {
+    /* handle.state 可能是只读/冻结对象（严格模式下赋值抛 TypeError）。
+       2026-12-07 用户实测 cursor-write-failed 就是这个。**不该阻断手术**：
+       拿不到游标就丢弃写句柄——没有旧 cursor，也就没有东西会用旧 seq 回写，
+       宿主下次访问时按新文件重建。 */
+    try {
+      const w = ctx?.get?.('sessionPersistence')?.tracker?.writers
+      if (typeof w?.delete === 'function') { w.delete(sessionId); writerDroppedLate = true }
+    } catch { /* 丢不掉只能放弃 */ }
+    if (!writerDroppedLate) return { ok: false, reason: 'cursor-unavailable-and-writer-stuck', fileWritten: true }
+  }
 
   /* ⑥ 修轮次计数 */
   let lastTurn = null
@@ -275,7 +286,7 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
   } catch (e) {
     return { ok: false, reason: 'verify: ' + String(e?.message ?? e).slice(0, 70), fileWritten: true }
   }
-  return { ok: true, mode: 'in-place', path: 'session-six-step', projectionsReset, projectionWritten, cursorApplied, lastTurn, rowsAfter: back.events.length }
+  return { ok: true, mode: 'in-place', path: 'session-six-step', projectionsReset, projectionWritten, cursorApplied, writerDroppedLate, lastTurn, rowsAfter: back.events.length }
 }
 
 /* ── 路线 B：清 writer + 重挂（不需要 Session 类） ───────────────────── */
@@ -352,9 +363,37 @@ async function surgeryByRemount(ctx, sessionId, file, r, deps) {
   try { const svc = ctx?.get?.('sessions'); if (typeof svc?.refresh === 'function') await svc.refresh() } catch { /* ignore */ }
 
   if (!remounted) {
-    let stillLive = false
-    try { stillLive = sessions?.get?.(sessionId) !== undefined } catch { /* ignore */ }
-    if (stillLive) return { ok: false, reason: 'remount-failed', fileWritten: true }
+    /* 2026-12-07 用户实测 remount-failed：detach/attach 在这台机器上会失败。
+       那就**不依赖它**——直接把内存 log 原地替换成磁盘内容（数组引用保持），
+       并尽力把 surfaceManager 重绑到同一数组。这比「重挂」更土但更可靠：
+       宿主的前端渲染读的是 live.log，长度与内容对齐后就不会再写旧 seq。
+       关键前提「旧写句柄已删」在上方已完成，所以没有旧 cursor 能回写。 */
+    let spliced = false
+    try {
+      const inst = sessions?.get?.(sessionId)
+      if (inst && Array.isArray(inst.log)) {
+        const diskRows = readSession(file).events
+        inst.log.length = 0
+        for (const ev of diskRows) inst.log.push(ev)
+        inst.eventsSnapshot = undefined
+        try { if (inst.surfaceManager) inst.surfaceManager.log = inst.log } catch { /* 绑不上就看下面的长度自证 */ }
+        remounted = true
+        spliced = true
+      }
+    } catch { /* fallthrough */ }
+    if (!spliced) {
+      let stillLive = false
+      let memLen = null
+      try {
+        const inst = sessions?.get?.(sessionId)
+        stillLive = inst !== undefined
+        if (inst && Array.isArray(inst.log)) memLen = inst.log.length
+      } catch { /* ignore */ }
+      const diskLen = (() => { try { return readSession(file).events.length } catch { return -1 } })()
+      if (stillLive && memLen !== null && memLen !== diskLen) {
+        return { ok: false, reason: 'remount-failed(mem=' + memLen + ',disk=' + diskLen + ')', fileWritten: true }
+      }
+    }
   }
 
   await new Promise((resolve) => setTimeout(resolve, 300))
