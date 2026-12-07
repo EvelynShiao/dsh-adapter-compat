@@ -2211,6 +2211,15 @@ window.__ModuleLoader__.load({
       useEffect(() => { void load() }, [load])
 
       /* 单条瘦身请求的唯一出口（单条与批量共用），响应是扁平对象。 */
+      /* 桌面壳的官方「重新加载界面」通道（SK 修复会话后用的同一条）：
+         已打开的会话在宿主内存里绑定着旧状态，重开不会重读磁盘——只有重载渲染进程
+         才能让瘦身后的内容真正显示出来（2026-12-07 用户实测「瘦完看还是旧的」）。 */
+      const DESKTOP_RELOAD_ROUTE = '/api/desktop/developer/reload'
+      const reloadHostUi = () => {
+        fetch(DESKTOP_RELOAD_ROUTE, { method: 'POST', credentials: 'same-origin' })
+          .then((response) => { if (!response.ok) window.location.reload() })
+          .catch(() => window.location.reload())
+      }
       const slimRequest = async (sessionId) => {
         const r = await fetchJson('/dsh-adapter-compat/slim', {
           method: 'POST', headers: { 'content-type': 'application/json' },
@@ -2221,7 +2230,12 @@ window.__ModuleLoader__.load({
           const msg = /open in the host|switch to another/i.test(String(code)) ? t('slimLiveGuard') : String(code)
           throw new Error(msg)
         }
-        return Math.max(0, Math.round(((r.data.before || 0) - (r.data.after || 0)) / 1024))
+        return {
+          savedKB: Math.max(0, Math.round(((r.data.before || 0) - (r.data.after || 0)) / 1024)),
+          runtimeState: r.data.runtimeState,
+          mode: r.data.mode,
+          skipped: r.data.skipped === true,
+        }
       }
 
       const slimOne = async (sessionId) => {
@@ -2278,10 +2292,10 @@ window.__ModuleLoader__.load({
         setConfirmBatch(false)
         const targets = selected.map((s) => ({ id: s.id, title: s.title || String(s.id).slice(0, 12) }))
         setBatch({ done: 0, total: targets.length }); setNote(''); setError('')
-        let ok = 0; let savedKB = 0
+        let ok = 0; let savedKB = 0; let touchedOpen = false
         const fails = []
         for (let i = 0; i < targets.length; i++) {
-          try { savedKB += await slimRequest(targets[i].id); ok++ }
+          try { const one = await slimRequest(targets[i].id); savedKB += one.savedKB; if (one.mode === 'in-place' || one.runtimeState === 'open') touchedOpen = true; ok++ }
           catch (e) { fails.push(`${targets[i].title}:${String(e && e.message ? e.message : e).slice(0, 60)}`) }
           setBatch({ done: i + 1, total: targets.length })
         }
