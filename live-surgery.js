@@ -207,6 +207,14 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
     live.surfaceManager = rebuilt.surfaceManager
     try { live.surfaceManager.log = live.log } catch { /* 自证兜底 */ }
     live.firstLiveSeq = rebuilt.firstLiveSeq
+    // requestHeader()/requestContext() 是按 log 位置增量折叠的缓存；log 原地换短后
+    // headerFoldSeq 会大于新 log 长度 → 永远返回术前旧 header、新 header 不再入 fold。
+    // 后果：provider 相同时新 request/header 被静默跳过（retry 悬空 → 宿主拒载），
+    // 不同时每次请求都白写 change header。必须清零（2026-12-07 实证）。
+    live.headerFold = undefined
+    live.headerFoldSeq = 0
+    live.contextFold = undefined
+    live.contextFoldSeq = 0
   } catch (e) {
     return { ok: false, reason: 'swap: ' + String(e?.message ?? e).slice(0, 60), fileWritten: true }
   }
