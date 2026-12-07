@@ -384,6 +384,13 @@ async function surgeryByRemount(ctx, sessionId, file, r, deps) {
         inst.log.length = 0
         for (const ev of diskRows) inst.log.push(ev)
         inst.eventsSnapshot = undefined
+        // Same position-indexed fold problem as the main surgery path: a shorter
+        // log leaves headerFoldSeq past the end, so requestHeader() keeps returning
+        // the pre-rewrite header (2026-12-07).
+        inst.headerFold = undefined
+        inst.headerFoldSeq = 0
+        inst.contextFold = undefined
+        inst.contextFoldSeq = 0
         try { if (inst.surfaceManager) inst.surfaceManager.log = inst.log } catch { /* 绑不上就看下面的长度自证 */ }
         remounted = true
         spliced = true
