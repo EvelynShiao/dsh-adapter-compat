@@ -2728,7 +2728,8 @@ export async function slimSessionFile(ctx, sessionId, options = {}) {
     result.lastTurn = surgery.lastTurn
     try { result.bytes = statSync(located.file).size } catch { /* ignore */ }
     try { const sessions = ctx?.get?.('sessions'); if (typeof sessions?.refresh === 'function') await sessions.refresh() } catch { /* ignore */ }
-    appendCompatLog(`slim(in-place) ${sessionId.slice(0, 18)}: ${r.before} -> ${r.after} (saved ${r.saved}, removed ${r.removed?.length ?? 0}, projectionsReset=${surgery.projectionsReset})`)
+    result.firstAttempt = surgery.firstAttempt
+    appendCompatLog(`slim(${surgery.path ?? "in-place"}) ${sessionId.slice(0, 18)}: ${r.before} -> ${r.after} (saved ${r.saved}, removed ${r.removed?.length ?? 0}, projReset=${surgery.projectionsReset}, projWritten=${surgery.projectionWritten}, cursor=${surgery.cursorApplied}, A=${surgery.firstAttempt ?? "-"})`)
     return result
   }
 
