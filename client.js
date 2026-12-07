@@ -424,7 +424,7 @@ window.__ModuleLoader__.load({
       exitNote: '改完点保存即生效，不用重启',
       save: '保存',
       /* 扫描与校准频率（2026-10-16 用户要求：频率/自动扫描/校准都要能控，且要能手跑） */
-      cadNav: '扫描与校准频率',
+      cadNav: '会话及标题扫描',
       cadDesc: '控制「什么时候扫」和「扫多勤」——默认值就是插件长期以来的行为',
       cadChangeTitle: '会话盘变化后（含 dsh-sync 同步落盘）自动做什么：',
       cadRescan: '标题预热 + 重扫列表',
@@ -551,6 +551,12 @@ window.__ModuleLoader__.load({
       slimSizeUnit: ' KB',
       slimLiveGuard: '该会话正在宿主里打开，先切到别的会话再瘦身',
       slimNote: '瘦身是真删（物理切除旧轮次），不可逆；正在生成的会话会被跳过。',
+      slimSortLabel: '排序',
+      slimSortFollow: '跟随侧栏',
+      slimSortTimeDesc: '时间 ↓',
+      slimSortTimeAsc: '时间 ↑',
+      slimSortSizeDesc: '体积 ↓',
+      slimSortSizeAsc: '体积 ↑',
       healBoot: '开机自动扫',
       healBootDesc: '启动 15 秒后一次性扫描并修复（不加定时器，不常驻）',
       healSend: '发送前扫',
@@ -717,7 +723,7 @@ window.__ModuleLoader__.load({
       thresholdDesc: 'In auto mode, inputs below this value go straight into the input box; larger ones are packed as .txt',
       exitNote: 'Takes effect on save — no restart needed',
       save: 'Save',
-      cadNav: 'Scan & calibration frequency',
+      cadNav: 'Session & title scanning',
       cadDesc: 'Controls when to scan and how often — the defaults match the long-standing behavior of this plugin',
       cadChangeTitle: 'After session-file changes (incl. dsh-sync writes):',
       cadRescan: 'Title warm-up + list rescan',
@@ -838,6 +844,12 @@ window.__ModuleLoader__.load({
       slimSizeUnit: ' KB',
       slimLiveGuard: 'This session is open in the host — switch to another session first',
       slimNote: 'Slimming is a true delete (old turns are physically excised) and irreversible; generating sessions are skipped.',
+      slimSortLabel: 'Sort',
+      slimSortFollow: 'Follow sidebar',
+      slimSortTimeDesc: 'Time ↓',
+      slimSortTimeAsc: 'Time ↑',
+      slimSortSizeDesc: 'Size ↓',
+      slimSortSizeAsc: 'Size ↑',
       healBoot: 'Scan at boot',
       healBootDesc: 'One scan+repair 15s after startup (no timers, nothing resident)',
       healSend: 'Scan before send',
@@ -954,7 +966,7 @@ window.__ModuleLoader__.load({
       .ac-btn:disabled { opacity: .5; cursor: default; }
       .ac-btn-primary { border-color: var(--dsw-alias-state-business-primary); color: var(--dsw-alias-state-business-primary); }
       .ac-overlay { position: fixed; inset: 0; z-index: 1200; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .38); }
-      .ac-modal { width: min(560px, calc(100vw - 24px)); max-height: min(74vh, 620px); display: flex; flex-direction: column; box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l2); border-radius: 14px; background: var(--dsw-alias-bg-base); box-shadow: 0 12px 40px rgba(0, 0, 0, .25); overflow: hidden; }
+      .ac-modal { width: min(560px, calc(100vw - 24px)); max-height: min(74vh, 620px); display: flex; flex-direction: column; box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.35)); border-radius: 14px; background: var(--dsw-alias-bg-base, var(--dsw-alias-bg-layer-2, var(--dsh-color-bg, #1f1f1f))); color: var(--dsw-alias-label-primary, inherit); box-shadow: 0 12px 40px rgba(0, 0, 0, .25); overflow: hidden; }
       .ac-modal-wide { width: min(760px, calc(100vw - 24px)); max-height: min(84vh, 760px); }
       .ac-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--dsw-alias-border-l2); }
       .ac-modal-title { font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); }
@@ -2176,6 +2188,31 @@ window.__ModuleLoader__.load({
        原来只是 UI 壳借住在 session-kit，现在 UI 也归本插件，跨插件引用少一条。
        功能对齐原面板：按工作区折叠 + 本地搜索 + 单条/批量勾选瘦身 + 归档可见性。 */
     const SLIM_EXPAND_KEY_AC = 'dsh-adapter-compat.slim.expanded'
+    const SLIM_SORT_KEY_AC = 'dsh-adapter-compat.slim.sort'
+    const SLIM_SORT_MODES = ['ui', 'timeDesc', 'timeAsc', 'sizeDesc', 'sizeAsc']
+    function readSlimSortAc() {
+      try {
+        const raw = localStorage.getItem(SLIM_SORT_KEY_AC)
+        if (typeof raw === 'string' && SLIM_SORT_MODES.includes(raw)) return raw
+      } catch { /* ignore */ }
+      return 'ui'
+    }
+    function writeSlimSortAc(mode) {
+      try { localStorage.setItem(SLIM_SORT_KEY_AC, mode) } catch { /* ignore */ }
+    }
+    /** 组内排序：'ui' 原样（后端顺序＝侧栏），其余按所选键、同键按 id 稳定。 */
+    function sortSlimSessionsAc(list, mode) {
+      const arr = Array.isArray(list) ? [...list] : []
+      if (mode === 'ui') return arr
+      const tie = (a, b) => (a.id < b.id ? -1 : 1)
+      switch (mode) {
+        case 'timeDesc': return arr.sort((a, b) => ((Number(b?.updatedAt) || 0) - (Number(a?.updatedAt) || 0)) || tie(a, b))
+        case 'timeAsc': return arr.sort((a, b) => ((Number(a?.updatedAt) || 0) - (Number(b?.updatedAt) || 0)) || tie(a, b))
+        case 'sizeDesc': return arr.sort((a, b) => ((Number(b?.sizeBytes) || 0) - (Number(a?.sizeBytes) || 0)) || tie(a, b))
+        case 'sizeAsc': return arr.sort((a, b) => ((Number(a?.sizeBytes) || 0) - (Number(b?.sizeBytes) || 0)) || tie(a, b))
+        default: return arr
+      }
+    }
     function readSlimExpandedAc() {
       try {
         const parsed = JSON.parse(localStorage.getItem(SLIM_EXPAND_KEY_AC) || 'null')
@@ -2198,6 +2235,7 @@ window.__ModuleLoader__.load({
       const [batch, setBatch] = useState(null)
       const [confirmBatch, setConfirmBatch] = useState(false)
       const [showArchived, setShowArchived] = useState(false)
+      const [sortMode, setSortMode] = useState(readSlimSortAc)
 
       const load = useCallback(async () => {
         setError('')
@@ -2271,7 +2309,7 @@ window.__ModuleLoader__.load({
 
       const q = search.trim().toLocaleLowerCase()
       const groups = useMemo(() => {
-        const src = Array.isArray(list) ? list : []
+        const src = (Array.isArray(list) ? list : []).map((g) => ({ ...g, sessions: sortSlimSessionsAc(g.sessions, sortMode) }))
         if (q === '') return src
         const out = []
         for (const g of src) {
@@ -2281,7 +2319,7 @@ window.__ModuleLoader__.load({
           if (sessions.length > 0) out.push({ ...g, sessions })
         }
         return out
-      }, [list, q])
+      }, [list, q, sortMode])
 
       const flat = useMemo(() => groups.flatMap((g) => g.sessions), [groups])
       const selected = useMemo(() => flat.filter((s) => checked.has(s.id)), [flat, checked])
@@ -2315,6 +2353,16 @@ window.__ModuleLoader__.load({
                 style: { flex: 1, minWidth: 0 }, value: search,
                 onChange: (e) => setSearch(e.currentTarget.value),
               }),
+              /* 排序方式（与原「会话瘦身」面板同款）：跟随侧栏 / 时间↓↑ / 体积↓↑ */
+              h('select', {
+                className: 'ac-btn', value: sortMode, 'aria-label': t('slimSortLabel'),
+                onChange: (e) => { setSortMode(e.currentTarget.value); writeSlimSortAc(e.currentTarget.value) },
+              },
+                h('option', { value: 'ui' }, t('slimSortFollow')),
+                h('option', { value: 'timeDesc' }, t('slimSortTimeDesc')),
+                h('option', { value: 'timeAsc' }, t('slimSortTimeAsc')),
+                h('option', { value: 'sizeDesc' }, t('slimSortSizeDesc')),
+                h('option', { value: 'sizeAsc' }, t('slimSortSizeAsc'))),
               h('button', {
                 className: 'ac-btn',
                 onClick: () => setShowArchived((v) => !v),
@@ -2659,3 +2707,5 @@ window.__ModuleLoader__.load({
     return module.exports
   },
 })
+
+

@@ -2913,6 +2913,58 @@ export function installSlimRoute(ctx, config = {}) {
       },
     })
     appendCompatLog('slim route registered')
+    /* 诊断路由（2026-12-07）：暴露宿主内存里该会话的真实状态，用来判断
+       「手术有没有真的换掉内存 log」——这是「瘦完看还是旧的」唯一可靠判据。 */
+    try {
+      web.register({
+        kind: 'exact',
+        path: '/dsh-adapter-compat/inspect',
+        handler: async (req, res) => {
+          const reply = (status, obj) => {
+            try { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-transform' }); res.end(JSON.stringify(obj)) } catch { /* ignore */ }
+          }
+          try {
+            const url = new URL(String(req.url ?? ''), 'http://localhost')
+            const sessionId = url.searchParams.get('sessionId') ?? ''
+            if (!sessionId) return reply(400, { ok: false, error: 'missing sessionId' })
+            const sessions = ctx.get?.('sessions')
+            const live = typeof sessions?.get === 'function' ? sessions.get(sessionId) : undefined
+            const persistence = ctx.get?.('sessionPersistence')
+            const handleEntry = persistence?.tracker?.writers?.get?.(sessionId)
+            const agents = ctx.get?.('agents')
+            const agent = typeof agents?.get === 'function' ? agents.get(sessionId) : undefined
+            const located = listSessionFiles(dshHomeDir()).find((x) => x.id === sessionId)
+            let diskLen = null
+            if (located) { try { diskLen = readSession(located.file).events.length } catch { /* ignore */ } }
+            const memLen = live && Array.isArray(live.log) ? live.log.length : null
+            return reply(200, {
+              ok: true,
+              value: {
+                hasLive: Boolean(live),
+                memLogLen: memLen,
+                memLastSeq: live && Array.isArray(live.log) && live.log.length ? (live.log[live.log.length - 1]?.seq ?? null) : null,
+                diskLen,
+                inSync: memLen !== null && diskLen !== null ? memLen === diskLen : null,
+                hasWriter: handleEntry !== undefined,
+                writerCursor: handleEntry?.state?.cursor ?? null,
+                writerInherited: handleEntry?.state?.inheritedEventCount ?? null,
+                headerFoldSeq: live?.headerFoldSeq ?? null,
+                contextFoldSeq: live?.contextFoldSeq ?? null,
+                hasAgent: Boolean(agent),
+                agentStatus: agent?.status ?? null,
+                surfaceNodes: live?.surface?.nodes ? live.surface.nodes.length : null,
+                surfaceManagerBound: live?.surfaceManager ? live.surfaceManager.log === live.log : null,
+              },
+            })
+          } catch (error) {
+            return reply(500, { ok: false, error: String(error && error.message ? error.message : error).slice(0, 200) })
+          }
+        },
+      })
+      appendCompatLog('inspect route registered')
+    } catch (error) {
+      appendCompatLog('inspect route failed: ' + String(error && error.message ? error.message : error))
+    }
     // 瘦身列表（GET）：供设置页面板挑选会话
     try {
       web.register({
