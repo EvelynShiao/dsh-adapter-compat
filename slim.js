@@ -382,7 +382,10 @@ export function planSlim(events, options = {}) {
                  会被删除，而 assistant 的 tool-call **块**若留着，就变成「宣告了工具但没执行」
                  → 宿主 gate 报 step/end:openTools。所以这里必须把 text 与 tool-call 块一并去掉，
                  只留 reasoning（纯思考块宿主不校验配对）。 */
-              out0.data.message.content = cc0.filter((b) => b?.type !== 'text' && b?.type !== 'tool-call')
+              /* 2026-12-08 实锤（session-3aa67783 残留 4 条纯思维链）：这里此前只过滤
+                 text 与 tool-call，**漏了 reasoning** → 含 user 的 step 里留下成片思维链
+                 （38514 字/26752 字都有）。思维链一律剥掉。 */
+              out0.data.message.content = cc0.filter((b) => b?.type !== 'text' && b?.type !== 'tool-call' && b?.type !== 'reasoning')
               if (out0.data.stream !== undefined) out0.data.stream = []
               patched.set(e.seq, out0)
               peeledAssistants += 1

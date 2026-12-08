@@ -234,16 +234,26 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
   /* ④.5 **把新投影写回缓存**（SK turns-del 同款，2026-10-08 的教训原文：
      「活体投影落盘（否则客户端 baseline 比它旧）」。此前这里错写成删 projcache，
      客户端拿不到新 baseline 就一直用旧渲染 → 用户看到「点了瘦身但没变化」。 */
+  /* 2026-12-08 用户实测实锤（session-3aa67783）：「你的只写盘不写缓存」——
+     实测两次瘦身前后 projcache 的 mtime 变了（17:01:48），但 turnOutline 长度
+     完全没变（3732 → 3732）。说明 `cache.write(live)` **写出去的是瘦身前的旧投影**：
+     内存里的投影 cells 虽然被第④步 delete 过，但 write 内部并没有从新 log 重算，
+     而是把手上已有的（旧）结果原样落盘。于是 UI 读缓存 → 永远显示瘦身前内容。
+     **正解是删掉缓存让宿主重建**：物理删除该会话的 projcache 文件，下次访问时
+     宿主从（已瘦身的）磁盘日志重新 fold 出投影。删掉后客户端 baseline 会重建，
+     不存在「比它旧」的问题——那条注释针对的是 SK 的删除场景（客户端自己持有 baseline），
+     这里是瘦身且我们会同时通知前端重载。 */
   let projectionWritten = false
-  try {
-    const cache = ctx.get?.('sessionProjectionCache')
-    if (cache && typeof cache.write === 'function' && live) {
-      await cache.write(live)
-      projectionWritten = true
-    }
-  } catch { /* 写失败再退回删缓存 */ }
-  if (!projectionWritten && typeof home === 'string' && home) {
-    try { rmProjcache(home, sessionId) } catch { /* ignore */ }
+  let projectionRemoved = false
+  if (typeof home === 'string' && home) {
+    try { rmProjcache(home, sessionId); projectionRemoved = true } catch { /* ignore */ }
+  }
+  /* 删除后仍尝试让内存里的缓存对象丢弃该会话，避免它稍后又被写回旧值。 */
+  if (!projectionRemoved) {
+    try {
+      const cache = ctx.get?.('sessionProjectionCache')
+      if (cache && typeof cache.delete === 'function' && live) { await cache.delete(live); projectionWritten = true }
+    } catch { /* ignore */ }
   }
 
   /* ⑤ 修写游标 */
@@ -294,7 +304,7 @@ async function surgeryWithSession(Session, ctx, sessionId, file, r, deps) {
   } catch (e) {
     return { ok: false, reason: 'verify: ' + String(e?.message ?? e).slice(0, 70), fileWritten: true }
   }
-  return { ok: true, mode: 'in-place', path: 'session-six-step', projectionsReset, projectionWritten, cursorApplied, writerDroppedLate, lastTurn, rowsAfter: back.events.length }
+  return { ok: true, mode: 'in-place', path: 'session-six-step', projectionsReset, projectionWritten, projectionRemoved, cursorApplied, writerDroppedLate, lastTurn, rowsAfter: back.events.length }
 }
 
 /* ── 路线 B：清 writer + 重挂（不需要 Session 类） ───────────────────── */
