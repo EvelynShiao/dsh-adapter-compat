@@ -2253,12 +2253,43 @@ window.__ModuleLoader__.load({
          已打开的会话在宿主内存里绑定着旧状态，重开不会重读磁盘——只有重载渲染进程
          才能让瘦身后的内容真正显示出来（2026-12-07 用户实测「瘦完看还是旧的」）。 */
       const DESKTOP_RELOAD_ROUTE = '/desktop/developer/reload'
-      const reloadHostUi = () => {
-        /* 该路由实测只允许 GET/HEAD（POST 一律 405，allow: GET, HEAD）。
-           之前用 POST 导致重载从未成功——这就是「UI 里看到的还是瘦身前内容」的根因。 */
-        fetch(DESKTOP_RELOAD_ROUTE, { method: 'GET', credentials: 'same-origin' })
-          .then((response) => { if (!response.ok) window.location.reload() })
-          .catch(() => window.location.reload())
+      /* 瘦身后让界面立刻反映新内容（照搬 SK 的 hardRefreshSessionAfterPhysical，
+         2026-12-08 用户点名「我 session-kit 就是能正常删除」——SK 删除后能即时生效，
+         靠的正是这一套，而不是刷新页面）：
+           ① unfreezeClientProjections：客户端投影按 seq 只进不退，物理删除让日志变短后
+              旧 seq 会把后续帧全部丢弃 → 投影永久冻结。必须先 clear + 摘掉 load/inflight
+              再 refreshProjections 重取。
+           ② resync()：重建该会话的事件流历史（官方聊天视图按 append 渲染，不会因 replace
+              撤销已画出的行，所以必须 resync 才能重新拉一遍）。
+         两条都不需要整页刷新；拿不到这些面时才退化为 reload 兜底。 */
+      const hardRefreshSession = async (sessionId) => {
+        try {
+          const sessions = ctx?.get?.('sessions') ?? ctx?.sessions
+          const session = sessions?.binding?.(sessionId)?.session
+          if (!session) return false
+          /* ① 解冻客户端投影 */
+          try {
+            const manager = sessions?.manager ?? sessions
+            const loads = manager?.projectionLoads
+            if (typeof sessions?.refreshProjections === 'function' && loads && typeof loads.delete === 'function') {
+              try { session.projections?.clear?.() } catch { /* ignore */ }
+              try { loads.delete(sessionId) } catch { /* ignore */ }
+              try { manager?.projectionInflight?.delete?.(sessionId) } catch { /* ignore */ }
+              const p = sessions.refreshProjections(sessionId)
+              if (p && typeof p.catch === 'function') p.catch(() => {})
+            }
+          } catch { /* 拿不到投影面就只做历史重建 */ }
+          /* ② 重建历史 */
+          const snapshot = session.getSnapshot?.()
+          if (snapshot?.openState === 'cold' && typeof session.open === 'function') {
+            await session.open()
+          } else if (typeof session.resync === 'function') {
+            await session.resync()
+          } else {
+            return false
+          }
+          return true
+        } catch { return false }
       }
       const slimRequest = async (sessionId) => {
         const r = await fetchJson('/dsh-adapter-compat/slim', {
@@ -2283,9 +2314,16 @@ window.__ModuleLoader__.load({
         if (busy !== '' || batch !== null) return
         setConfirm(''); setBusy(sessionId); setNote(''); setError('')
         try {
-          const savedKB = await slimRequest(sessionId)
-          setNote(`${t('slimDone')}：-${savedKB}${t('slimSizeUnit')}`)
+          const res = await slimRequest(sessionId)
+          if (res.skipped) setNote(String(t('slimNoGain') || '该会话瘦身后体积不会变小，已跳过'))
+          else setNote(`${t('slimDone')}：-${res.savedKB}${t('slimSizeUnit')}`)
           await load()
+          /* 宿主内存里持有该会话（原地手术）→ 客户端投影与历史都还是旧的，
+             必须按 SK 同款做硬刷新（解冻投影 + resync），否则界面停在瘦身前。 */
+          if (res.mode === 'in-place' || res.runtimeState === 'open') {
+            const ok = await hardRefreshSession(sessionId)
+            if (!ok) window.location.reload()
+          }
         } catch (e) { setError(`${t('slimFailed')}: ${String(e && e.message ? e.message : e)}`) }
         finally { setBusy('') }
       }
@@ -2332,11 +2370,16 @@ window.__ModuleLoader__.load({
         setConfirmBatch(false)
         const targets = selected.map((s) => ({ id: s.id, title: s.title || String(s.id).slice(0, 12) }))
         setBatch({ done: 0, total: targets.length }); setNote(''); setError('')
-        let ok = 0; let savedKB = 0; let touchedOpen = false
+        let ok = 0; let savedKB = 0
+        const touchedOpen = []
         const fails = []
         for (let i = 0; i < targets.length; i++) {
-          try { const one = await slimRequest(targets[i].id); savedKB += one.savedKB; if (one.mode === 'in-place' || one.runtimeState === 'open') touchedOpen = true; ok++ }
-          catch (e) { fails.push(`${targets[i].title}:${String(e && e.message ? e.message : e).slice(0, 60)}`) }
+          try {
+            const one = await slimRequest(targets[i].id)
+            savedKB += one.savedKB
+            if (one.mode === 'in-place' || one.runtimeState === 'open') touchedOpen.push(targets[i].id)
+            ok++
+          } catch (e) { fails.push(`${targets[i].title}:${String(e && e.message ? e.message : e).slice(0, 60)}`) }
           setBatch({ done: i + 1, total: targets.length })
         }
         setBatch(null); setChecked(new Set())
@@ -2344,6 +2387,11 @@ window.__ModuleLoader__.load({
           ? `${t('slimBatchDone').replace('{count}', String(ok))}：-${savedKB}${t('slimSizeUnit')}`
           : `${t('slimBatchPartial').replace('{done}', String(ok)).replace('{failed}', String(fails.length))} · ${fails[0]}`)
         await load().catch(() => undefined)
+        /* 批量里只要有一个是宿主持有的（原地手术），就要逐个硬刷新它的客户端投影与历史 */
+        for (const id of touchedOpen) {
+          const done = await hardRefreshSession(id)
+          if (!done) { window.location.reload(); return }
+        }
       }
 
       const body = list === null
