@@ -2625,6 +2625,25 @@ window.__ModuleLoader__.load({
     function apply(ctx) {
       const applyCtx = ctx
       ensureStyles()
+      /* 2026-12-08 用户点名：桌面端菜单里没有「刷新」，F5 按了没反应，只剩 F12。
+         原因是壳的菜单只在 development 构建里挂 role:'reload'，生产版没有；
+         但渲染层自己能重载。这里补 F5 / Ctrl+R / Cmd+R —— 只重载页面，
+         宿主进程与所有会话不受影响（等价于浏览器 F5）。 */
+      try {
+        ctx.effect(() => {
+          const onReloadKeyDown = (event) => {
+            if (event.defaultPrevented) return
+            const key = typeof event.key === 'string' ? event.key : ''
+            const chord = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && key.toLowerCase() === 'r'
+            if (key !== 'F5' && !chord) return
+            event.preventDefault()
+            event.stopPropagation()
+            window.location.reload()
+          }
+          window.addEventListener('keydown', onReloadKeyDown, true)
+          return () => window.removeEventListener('keydown', onReloadKeyDown, true)
+        }, `${NS}: reload shortcut (F5 / Ctrl+R)`)
+      } catch { /* 键盘绑定失败不影响其他功能 */ }
       /* 2026-11-12 i18n：注册宿主 locale（zh/en），语言切换由宿主重渲染生效；locale 服务缺席时回落中文。 */
       try {
         ctx.effect(() => ctx.locale && ctx.locale.register && ctx.locale.register(NS, { zh: ZH, en: EN }), `${NS}: dictionaries`)
