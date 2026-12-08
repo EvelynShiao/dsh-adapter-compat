@@ -2319,10 +2319,11 @@ window.__ModuleLoader__.load({
           else setNote(`${t('slimDone')}：-${res.savedKB}${t('slimSizeUnit')}`)
           await load()
           /* 宿主内存里持有该会话（原地手术）→ 客户端投影与历史都还是旧的，
-             必须按 SK 同款做硬刷新（解冻投影 + resync），否则界面停在瘦身前。 */
+             必须按 SK 同款做硬刷新（解冻投影 + resync），否则界面停在瘦身前。
+             **绝不用 location.reload()**：SK 的删除/瘦身从不刷新整页，
+             拿不到面时宁可保持旧行为（用户按自己的节奏刷新），也不要替用户刷新。 */
           if (res.mode === 'in-place' || res.runtimeState === 'open') {
-            const ok = await hardRefreshSession(sessionId)
-            if (!ok) window.location.reload()
+            await hardRefreshSession(sessionId)
           }
         } catch (e) { setError(`${t('slimFailed')}: ${String(e && e.message ? e.message : e)}`) }
         finally { setBusy('') }
@@ -2388,10 +2389,7 @@ window.__ModuleLoader__.load({
           : `${t('slimBatchPartial').replace('{done}', String(ok)).replace('{failed}', String(fails.length))} · ${fails[0]}`)
         await load().catch(() => undefined)
         /* 批量里只要有一个是宿主持有的（原地手术），就要逐个硬刷新它的客户端投影与历史 */
-        for (const id of touchedOpen) {
-          const done = await hardRefreshSession(id)
-          if (!done) { window.location.reload(); return }
-        }
+        for (const id of touchedOpen) await hardRefreshSession(id)
       }
 
       const body = list === null
