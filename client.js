@@ -2252,9 +2252,11 @@ window.__ModuleLoader__.load({
       /* 桌面壳的官方「重新加载界面」通道（SK 修复会话后用的同一条）：
          已打开的会话在宿主内存里绑定着旧状态，重开不会重读磁盘——只有重载渲染进程
          才能让瘦身后的内容真正显示出来（2026-12-07 用户实测「瘦完看还是旧的」）。 */
-      const DESKTOP_RELOAD_ROUTE = '/api/desktop/developer/reload'
+      const DESKTOP_RELOAD_ROUTE = '/desktop/developer/reload'
       const reloadHostUi = () => {
-        fetch(DESKTOP_RELOAD_ROUTE, { method: 'POST', credentials: 'same-origin' })
+        /* 该路由实测只允许 GET/HEAD（POST 一律 405，allow: GET, HEAD）。
+           之前用 POST 导致重载从未成功——这就是「UI 里看到的还是瘦身前内容」的根因。 */
+        fetch(DESKTOP_RELOAD_ROUTE, { method: 'GET', credentials: 'same-origin' })
           .then((response) => { if (!response.ok) window.location.reload() })
           .catch(() => window.location.reload())
       }
