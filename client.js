@@ -22,6 +22,11 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const primitives = require('@deepseek-ai/dsh-client-ui-primitives')
     const { createElement: h, useState, useEffect, useCallback, useMemo, useRef } = React
+    /* 客户端 ctx 桥（2026-12-09 实锤的 bug）：hardRefreshSession 定义在 apply(ctx) 之外，
+       直接写 `ctx.get(...)` 会命中未定义变量 → ReferenceError 被 try/catch 吞掉 →
+       函数永远返回 false → 瘦身后界面从不刷新（用户三次报「还是不生效」的真因）。
+       这里用模块级桥接变量，apply 时赋值。 */
+    let ADAPTER_CTX = null
     /* ── ModelSelect：仿 MemorySelect（分组下拉 + 可搜索 + 选中勾）────────────── */
     function ModelSelect({ value, options, disabled, placeholder, ariaLabel, onChange, searchable = false, searchPlaceholder }) {
       const [open, setOpen] = React.useState(false)
@@ -965,12 +970,12 @@ window.__ModuleLoader__.load({
       .ac-btn:hover:not(:disabled) { border-color: var(--dsw-alias-state-business-primary); }
       .ac-btn:disabled { opacity: .5; cursor: default; }
       .ac-btn-primary { border-color: var(--dsw-alias-state-business-primary); color: var(--dsw-alias-state-business-primary); }
-      .ac-overlay { position: fixed; inset: 0; z-index: 1200; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .38); }
-      .ac-modal { width: min(560px, calc(100vw - 24px)); max-height: min(74vh, 620px); display: flex; flex-direction: column; box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.35)); border-radius: 14px; background: var(--dsw-alias-bg-base, var(--dsw-alias-bg-layer-2, var(--dsh-color-bg, #1f1f1f))); color: var(--dsw-alias-label-primary, inherit); box-shadow: 0 12px 40px rgba(0, 0, 0, .25); overflow: hidden; }
+      .ac-overlay { position: fixed; inset: 0; z-index: 1200; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .55); }
+      .ac-modal { width: min(560px, calc(100vw - 24px)); max-height: min(74vh, 620px); display: flex; flex-direction: column; box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.35)); border-radius: 14px; /* 2026-12-08：主题变量在半透明主题下会导致整个弹窗「透明」——先铺一层不透明底色，再用主题色覆盖 */ background-color: #1b1b1f; background-image: none; background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-base, #1b1b1f)); color: var(--dsw-alias-label-primary, #eee); box-shadow: 0 12px 40px rgba(0, 0, 0, .55); overflow: hidden; }
       .ac-modal-wide { width: min(760px, calc(100vw - 24px)); max-height: min(84vh, 760px); }
       .ac-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--dsw-alias-border-l2); }
       .ac-modal-title { font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); }
-      .ac-modal-body { flex: 1; overflow-y: auto; padding: 12px 16px; display: flex; flex-direction: column; gap: 12px; }
+      .ac-modal-body { flex: 1; overflow-y: auto; padding: 12px 16px; display: flex; flex-direction: column; gap: 12px; background: transparent; }
       .ac-modal-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--dsw-alias-border-l2); }
       .ac-select { font: inherit; font-size: 13px; height: 34px; padding: 0 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); outline: none; max-width: 100%; }
       .ac-select:focus { border-color: var(--dsw-alias-state-business-primary); }
@@ -2263,10 +2268,21 @@ window.__ModuleLoader__.load({
               撤销已画出的行，所以必须 resync 才能重新拉一遍）。
          两条都不需要整页刷新；拿不到这些面时才退化为 reload 兜底。 */
       const hardRefreshSession = async (sessionId) => {
+        /* 注意：这里必须用模块级 ADAPTER_CTX。本函数定义在 apply(ctx) 之外，
+           直接写 `ctx?.get?.()` 会因为 ctx 未声明抛 ReferenceError，且 optional
+           chaining **保护不了未声明变量** → 每次都被 catch 吞掉、静默返回 false。
+           这是「瘦身后界面不刷新」反复三天的真因（2026-12-09 定案）。 */
+        const c = ADAPTER_CTX
+        const trace = (tag, data) => {
+          try {
+            fetch('/dsh-adapter-compat/client-log', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ tag, data }) }).catch(() => {})
+          } catch { /* ignore */ }
+        }
+        if (!c) { trace('hardRefresh/no-ctx', { sessionId }); return false }
         try {
-          const sessions = ctx?.get?.('sessions') ?? ctx?.sessions
+          const sessions = (typeof c.get === 'function' ? c.get('sessions') : undefined) ?? c.sessions
           const session = sessions?.binding?.(sessionId)?.session
-          if (!session) return false
+          if (!session) { trace('hardRefresh/no-binding', { sessionId, hasSessions: Boolean(sessions) }); return false }
           /* ① 解冻客户端投影 */
           try {
             const manager = sessions?.manager ?? sessions
@@ -2281,15 +2297,21 @@ window.__ModuleLoader__.load({
           } catch { /* 拿不到投影面就只做历史重建 */ }
           /* ② 重建历史 */
           const snapshot = session.getSnapshot?.()
-          if (snapshot?.openState === 'cold' && typeof session.open === 'function') {
+          const openState = snapshot?.openState
+          if (openState === 'cold' && typeof session.open === 'function') {
             await session.open()
           } else if (typeof session.resync === 'function') {
             await session.resync()
           } else {
+            trace('hardRefresh/no-method', { sessionId, openState })
             return false
           }
+          trace('hardRefresh/ok', { sessionId, openState })
           return true
-        } catch { return false }
+        } catch (e) {
+          trace('hardRefresh/error', { sessionId, error: String(e && e.message ? e.message : e).slice(0, 200) })
+          return false
+        }
       }
       const slimRequest = async (sessionId) => {
         const r = await fetchJson('/dsh-adapter-compat/slim', {
@@ -2670,6 +2692,9 @@ window.__ModuleLoader__.load({
 
     function apply(ctx) {
       const applyCtx = ctx
+      /* 把客户端 ctx 桥到模块级，供 apply 外定义的 hardRefreshSession 使用
+         （2026-12-09：此前那里直接引用 ctx，未声明 → ReferenceError 被吞 → 永不生效）。 */
+      try { ADAPTER_CTX = ctx } catch { /* ignore */ }
       ensureStyles()
       /* 2026-12-08 用户点名：桌面端菜单里没有「刷新」，F5 按了没反应，只剩 F12。
          原因是壳的菜单只在 development 构建里挂 role:'reload'，生产版没有；
@@ -2774,5 +2799,6 @@ window.__ModuleLoader__.load({
     return module.exports
   },
 })
+
 
 

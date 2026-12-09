@@ -2966,6 +2966,32 @@ export function installSlimRoute(ctx, config = {}) {
     } catch (error) {
       appendCompatLog('inspect route failed: ' + String(error && error.message ? error.message : error))
     }
+    /* 客户端打点（2026-12-09）：前端 hardRefreshSession 是否执行/成功，此前完全不可见
+       （它定义在 apply 外引用未声明的 ctx → ReferenceError 被 catch 吞掉 → 三天误判为后端没生效）。 */
+    try {
+      web.register({
+        kind: 'exact',
+        path: '/dsh-adapter-compat/client-log',
+        handler: async (req, res) => {
+          const reply = (status, obj) => {
+            try { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-transform' }); res.end(JSON.stringify(obj)) } catch { /* ignore */ }
+          }
+          if (req.method !== 'POST') return reply(405, { ok: false, error: 'method-not-allowed' })
+          let body = ''
+          req.on('data', (c) => { if (body.length < 8192) body += c })
+          req.on('end', () => {
+            try {
+              const payload = body ? JSON.parse(body) : {}
+              appendCompatLog('CLIENT ' + String(payload.tag ?? 'log') + ' ' + JSON.stringify(payload.data ?? {}).slice(0, 600))
+              reply(200, { ok: true })
+            } catch { reply(200, { ok: false }) }
+          })
+        },
+      })
+      appendCompatLog('client-log route registered')
+    } catch (error) {
+      appendCompatLog('client-log route failed: ' + String(error && error.message ? error.message : error))
+    }
     // 瘦身列表（GET）：供设置页面板挑选会话
     try {
       web.register({
